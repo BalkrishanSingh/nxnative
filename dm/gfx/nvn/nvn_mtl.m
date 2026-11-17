@@ -3134,9 +3134,19 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
         d.mipmapLevelCount = fit;
     }
     if (d.textureType == MTLTextureType2DMultisample || d.textureType == MTLTextureType2DMultisampleArray) {
-        if (d.sampleCount < 2 || ![g_dev supportsTextureSampleCount:d.sampleCount]) {
-            RED_ONCE(115, "multisample texture of %lu samples: this GPU has no such texture, not made (format %#x, first case ser=%llu)", (unsigned long)d.sampleCount, t->d.format, (unsigned long long)t->serial);
-            return nil;
+        if (d.sampleCount < 2) return nil;
+        if (![g_dev supportsTextureSampleCount:d.sampleCount]) {
+            NSUInteger s = d.sampleCount;
+            while (s > 2 && ![g_dev supportsTextureSampleCount:s]) s >>= 1;
+            if ([g_dev supportsTextureSampleCount:s]) {
+                RED_ONCE(115, "multisample texture of %lu samples: this GPU supports up to %lu, clamped (format %#x, first case ser=%llu)",
+                         (unsigned long)d.sampleCount, (unsigned long)s, t->d.format, (unsigned long long)t->serial);
+                d.sampleCount = s;
+            } else {
+                RED_ONCE(115, "multisample texture of %lu samples: this GPU has no such texture, not made (format %#x, first case ser=%llu)",
+                         (unsigned long)d.sampleCount, t->d.format, (unsigned long long)t->serial);
+                return nil;
+            }
         }
     }
     d.storageMode = MTLStorageModePrivate;   // Render targets and assets both go in GPU private storage (lossless compression available)

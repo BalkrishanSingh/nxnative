@@ -161,6 +161,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Super Monkey Ball Banana Rumble](../../dm/games/010031F019294000/README.md#files-and-shaders): URP's `CopyDepth` (`a3d53d20b89e6015`) reads the multisample depth buffer at the title.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_ms_slot`: the reflection of each multisample type, the multisample dummies of every pixel class, the 1D dummy beside the multisample array's, and a kernel reading the float, uint and depth dummies through multisample arguments under Metal API validation (all samples 0).
 
+### Unsupported multisample sample counts clamped
+
+- **Symptom:** `[RED] multisample texture of 8 samples: this GPU has no such texture, not made`, followed by `[RED] no render target could get an MTLTexture`. Off-screen render passes using high sample counts are skipped, leaving resolved textures or previews solid black.
+- **Cause:** Apple Silicon GPUs (M1 through M4) support 1, 2, and 4 MSAA samples in hardware (`supportsTextureSampleCount:8` is false). `tex_desc` in `nvn_mtl.m` previously returned `nil` for any sample count unsupported by the GPU.
+- **Fix:** `tex_desc` clamps unsupported multisample sample counts down to the maximum supported count (`s >>= 1` while unsupported, e.g. 8 to 4 samples) and logs `RED_ONCE(115, ...)`. Passes and pipelines take their sample count from the attachment's `sampleCount`, draw normally, and resolve to single-sample targets via hardware multisample resolve.
+- **Check:** `make -C dm/gfx/tests check_t_view_levels GAME=<id>` checks that an 8-sample multisample texture is created where supported and clamped to the supported count where not; `check_t_pso_msaa` verifies pipeline creation and draws across all multisample execution modes.
+- **Found on:** [Cruis'n Blast](../../dm/games/0100B41013C82000/README.md#found-on-this-game): vehicle preview cards rendered into an 8-sample RGBA8 target before resolve.
+
 ### Integer views for images a shader declares uint or int
 
 - **Symptom:** translucent UI (frosted text bands, button guides, dialog headers) yellow and white.
