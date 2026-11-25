@@ -2,12 +2,14 @@
 """Unity's frame-rate settings, found in main through the engine's internal-call table, without a build ID: patch_nso.py writes their places into main's fixups and the host writes
 the profile's fps_target there (hle_fpslock.c).
 IL2CPP registers the engine's internal calls from two parallel tables in main's data: one of name strings ("UnityEngine.Application::set_targetFrameRate"), and right after it one of
-the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 2019.4 and 2017.4 register them from code instead,
-one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
+the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 6000.3 (TANUKI: Pon's Summer) keeps one registration loop per
+module with int32 self-relative name offsets (`ldrsw xT, [xN, xI, lsl #2]; add x0, xN, xT`) paired with relocated function pointers (`ldr x1, [xF, xI, lsl #3]`, icall_offset_table).
+Unity 2019.4 and 2017.4 register them from code instead, one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
 - Application.set_targetFrameRate stores its argument into a global int32 (adrp xN; str w0, [xN, #lo]), possibly behind a branch: UNITY_TARGET_FPS, that global's offset.
 - QualitySettings.get_vSyncCount reads the current quality level's count: the QualitySettings object from a global (adrp; ldr xQ, [xP, #lo]) or from the engine's managers array
   (bl to mov w0, #K; b to adrp; add; ldr x0, [x8, w0, sxtw #3]: GetManagerFromContext(K)), the level index (ldrsw xI, [xQ, #IDX]), the levels (ldr xA, [xQ, #ARR]), the level
-  (add xL, xA, xI, lsl #S, or mov wT, #SIZE; madd xL, xI, xT, xA), the count (ldr w0, [xL, #VSYNC]): UNITY_QS_PTR (the global), _IDX, _ARR, _SIZE, _VSYNC.
+  (add xL, xA, xI, lsl #S, or mov wT, #SIZE; madd/smaddl xL, xI, xT, xA), the count (ldr w0, [xL, #VSYNC]): UNITY_QS_PTR (the global), _IDX, _ARR, _SIZE, _VSYNC.
+- GfxDeviceNVN's cached vblank waiter state (Unity 6000.3+): the caller of nvnWindowGetPresentInterval stores m_VSyncCount (str w0) and m_VSyncPeriod = count / 60.0f (scvtf; movz #0x4270, lsl #16; fdiv; str s0): UNITY_NVN_VSYNC, UNITY_NVN_PERIOD.
 Found on The Rogue Prince of Persia 1.1.0 (Unity 6000.0.64f1): targetFrameRate at main+0x8d33de8, vSyncCount at [[main+0x90957d8]+0x20] + [[main+0x90957d8]+0x64] * 0x100 + 0x88,
 which the game sets to 2 (present interval 2) and leaves targetFrameRate at -1. Checked on the Unity mains on the drives (2026-11-08): Donkey Kong Country Returns HD (6000.0.28f1)
 has the same layout; Super Mario RPG (2021.3.15f1) reaches QualitySettings through GetManagerFromContext(11) and has levels of 0xa8 bytes with the count at +0x68, its
@@ -15,7 +17,7 @@ targetFrameRate setter behind a branch; Fire Emblem Engage (2020.3.18f1) the sam
 the manager getter; Return of the Obra Dinn (2017.4) registers from code (get_vSyncCount only), its managers-array lookup adding the index before an offset load. Unity 2022.3 (SUPER
 ROBOT WARS Y, Super Monkey Ball Banana Rumble, Monster Train 2) keeps no table and registers no name from code that this reads: nothing is found there.
 Usage on its own: unity_fps.py <module>... (what it finds in each)"""
-import struct, sys, os
+import re, struct, sys, os
 
 TFR, VSYNC = 'UnityEngine.Application::set_targetFrameRate', 'UnityEngine.QualitySettings::get_vSyncCount'
 RET = 0xD65F03C0
@@ -33,6 +35,53 @@ def relocated(img):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from loader_census import got_values
     return got_values(img)
+
+def icall_offset_table(img, rel, text_end, ro_off, data_off):
+    """Unity 6000.3+ registers each module's internal calls in a loop over an int32 self-relative name-offset array (ldrsw xT, [xN, xI, lsl #2]; add x0, xN, xT) and a
+    relocated function-pointer array (ldr x1, [xF, xI, lsl #3]): return {name: fn} across every valid loop, or {}."""
+    if (img.find(b'\0' + TFR.encode() + b'\0', ro_off, data_off) < 0
+            and img.find(b'\0' + VSYNC.encode() + b'\0', ro_off, data_off) < 0):
+        return {}
+    out, conflicts = {}, set()
+    for mr in re.finditer(b'[\x78-\x7b][\xa0-\xbf]\xb8', img[:text_end]):
+        a = mr.start() - 1
+        if a % 4 or a + 12 > text_end: continue
+        u, v, w = struct.unpack_from('<III', img, a)
+        if (u & 0xFFE0FC00) != 0xB8A07800: continue                        # ldrsw xT, [xN, xI, lsl #2]
+        xt, xn, xi = u & 31, (u >> 5) & 31, (u >> 16) & 31
+        if v != (0x8B000000 | (xt << 16) | (xn << 5)): continue            # add x0, xN, xT
+        if (w & 0xFFFFFC1F) != (0xF8607801 | (xi << 16)): continue         # ldr x1, [xF, xI, lsl #3]
+        xf = (w >> 5) & 31
+        pages, addrs = {}, {}
+        for p in range(max(0, a - 48), a, 4):
+            ins = struct.unpack_from('<I', img, p)[0]
+            if is_adrp(ins): pages[ins & 31] = adrp_page(ins, p)
+            elif (ins & 0xFFC00000) == 0x91000000 and ((ins >> 5) & 31) in pages:   # add xD, xN, #imm
+                addrs[ins & 31] = pages[(ins >> 5) & 31] + ((ins >> 10) & 0xFFF)
+        base, fn_base = addrs.get(xn), addrs.get(xf)
+        if base is None or fn_base is None or not (ro_off <= base < data_off): continue
+        cnt = None
+        for p in range(a + 12, min(text_end, a + 40), 4):
+            ins = struct.unpack_from('<I', img, p)[0]
+            if (ins & 0x7F8003FF) == (0x7100001F | (xi << 5)):             # cmp xI/wI, #cnt
+                cnt = ((ins >> 10) & 0xFFF) << (12 * ((ins >> 22) & 1)); break
+        if not cnt or base + 4 * cnt > data_off: continue
+        parsed = []
+        for i in range(cnt):
+            s = base + struct.unpack_from('<i', img, base + 4 * i)[0]
+            fn = rel.get(fn_base + 8 * i, 0)
+            if not (ro_off <= s < data_off and 0 < fn < text_end): break
+            e = img.find(b'\0', s, s + 256)
+            raw = img[s:e] if e > s else b''
+            if b'::' not in raw or not raw.isascii(): break
+            parsed.append((raw.decode(), fn))
+        if len(parsed) == cnt:
+            for name, fn in parsed:
+                if name in out and out[name] != fn: conflicts.add(name)
+                else: out[name] = fn
+    for name in conflicts: out.pop(name, None)
+    return out
+
 
 def icall_table(img, rel, ro_off, data_off):
     """{internal call name: native function offset} from the name table and the function table right after it, or {} when main has neither (not Unity, or another layout)"""
@@ -149,7 +198,7 @@ def vsync_count(img, f, text_end):
         elif (u & 0xFFE00000) == 0x8B000000 and (u >> 22) & 3 == 0:   # add xD, xN, xM, lsl #s
             if regs.get(n, ('',))[0] == 'arr' and regs.get(m, ('',))[0] == 'idx': regs[d] = ('lvl', 1 << ((u >> 10) & 63))
             else: regs.pop(d, None)
-        elif (u & 0xFFE08000) == 0x9B000000:   # madd xD, xN, xM, xA
+        elif (u & 0xFFE08000) in (0x9B000000, 0x9B200000):   # madd xD, xN, xM, xA / smaddl xD, wN, wM, xA
             ri, rt, ra = regs.get(n, ('',)), regs.get(m, ('',)), regs.get((u >> 10) & 31, ('',))
             if ri[0] == 'idx' and rt[0] == 'imm' and ra[0] == 'arr': regs[d] = ('lvl', rt[1])
             else: regs.pop(d, None)
@@ -159,11 +208,76 @@ def vsync_count(img, f, text_end):
         elif (u & 0x0A000000) != 0x08000000 or (u >> 22) & 1: regs.pop(d, None)   # anything else that may write a register (stores and FP loads do not)
     return None
 
+
+def _has_adrp(img, a, window, rn, page):
+    return any(
+        is_adrp(w := struct.unpack_from('<I', img, b)[0]) and (w & 31) == rn and adrp_page(w, b) == page
+        for b in range(max(0, a - window), a, 4)
+    )
+
+
+def nvn_vsync(img, rel, text_end, ro_off, data_off):
+    """Unity NVN's GfxDeviceNVN::m_VSyncCount and m_VSyncPeriod (float seconds = count / 60.0f), from the caller of nvnWindowGetPresentInterval
+    that stores str w0, [x?, #off] and scvtf; movz #0x4270, lsl #16 (60.0f); fdiv; str s0, [x?, #off]; fail-closed if ambiguous: return (vsync, period) or (None, None)."""
+    s = img.find(b'\0nvnWindowGetPresentInterval\0', ro_off, data_off) + 1
+    if s <= 0: return None, None
+    lo, page, slots = s & 0xFFF, s & ~0xFFF, set()
+    for a in range(0, text_end, 4):
+        w = struct.unpack_from('<I', img, a)[0]
+        if (w & 0xFFC00000) != 0x91000000 or ((w >> 10) & 0xFFF) != lo: continue
+        if not _has_adrp(img, a, 16, (w >> 5) & 31, page): continue
+        pages, got_call, regs = {}, False, {}
+        for b in range(a + 4, min(text_end, a + 64), 4):
+            u = struct.unpack_from('<I', img, b)[0]
+            if (u & 0xFFFFFC1F) == 0xD63F0000 or (u & 0xFC000000) == 0x94000000: got_call = True
+            elif got_call and is_adrp(u): pages[u & 31] = adrp_page(u, b)
+            elif got_call and (u & 0xFFC00000) == 0xF9400000 and ((u >> 5) & 31) in pages:
+                regs[u & 31] = pages[(u >> 5) & 31] + ((u >> 10) & 0xFFF) * 8
+            elif got_call and (u & 0xFFC0001F) == 0xF9000000 and ((u >> 5) & 31) in regs:   # str x0, [xN, #imm]
+                slots.add(regs[(u >> 5) & 31] + ((u >> 10) & 0xFFF) * 8); break
+    if len(slots) != 1: return None, None
+    slot = slots.pop()
+    spage, soff, matches = slot & ~0xFFF, (slot & 0xFFF) // 8, set()
+    for a in range(0, text_end, 4):
+        w = struct.unpack_from('<I', img, a)[0]
+        if (w & 0xFFC00000) != 0xF9400000 or ((w >> 10) & 0xFFF) != soff: continue
+        if not _has_adrp(img, a, 24, (w >> 5) & 31, spage): continue
+        regs, vc, vp, got_call, seen_scvtf, seen_60, seen_fdiv = {}, None, None, False, False, False, False
+        for b in range(max(0, a - 128), min(text_end, a + 96), 4):
+            u = struct.unpack_from('<I', img, b)[0]
+            if u == RET:
+                if b < a: regs.clear(); continue
+                break
+            d, n = u & 31, (u >> 5) & 31
+            if is_adrp(u): regs[d] = ('page', adrp_page(u, b))
+            elif (u & 0xFFC00000) == 0x91000000 and n in regs and regs[n][0] == 'page':
+                regs[d] = ('addr', regs[n][1] + ((u >> 10) & 0xFFF))
+            elif (u & 0xFFC00000) == 0xF9400000 and n in regs and regs[n][0] == 'page':
+                ga = regs[n][1] + ((u >> 10) & 0xFFF) * 8
+                if ga in rel: regs[d] = ('addr', rel[ga])
+                else: regs.pop(d, None)
+            elif b > a and ((u & 0xFFFFFC1F) == 0xD63F0000 or (u & 0xFC000000) == 0x94000000): got_call = True  # blr / bl
+            elif got_call and (u & 0xFFFFFC00) == 0x1E220000: seen_scvtf = True       # scvtf sD, wN
+            elif got_call and (u & 0xFFFFFFE0) == 0x52A84E00: seen_60 = True          # movz wD, #0x4270, lsl #16 (60.0f)
+            elif seen_scvtf and seen_60 and (u & 0xFFE0FC00) == 0x1E201800:           # fdiv sD, sN, sM
+                seen_fdiv = True
+            elif got_call and (u & 0xFFC0001F) == 0xB9000000 and n in regs:           # str w0, [xN, #imm]
+                if vc is None: vc = regs[n][1] + ((u >> 10) & 0xFFF) * 4
+            elif seen_fdiv and (u & 0xFFC0001F) == 0xBD000000 and n in regs:          # str s0, [xN, #imm]
+                vp = regs[n][1] + ((u >> 10) & 0xFFF) * 4; break
+            elif (u & 0x0A000000) != 0x08000000 or (u >> 22) & 1:                     # anything else that may write a GPR
+                regs.pop(d, None)
+        if vc and vp and vc >= data_off and vp >= data_off: matches.add((vc, vp))
+    return matches.pop() if len(matches) == 1 else (None, None)
+
+
 def find(img, text_end, ro_off, data_off):
-    """({'target': global offset, 'qs': (global, idx, arr, size, vsync)} with what was found, reason); ({}, why) when main has no table. The reason has '[RED] ' when the table is
-    there but a function's code was not read"""
+    """({'target': global offset, 'qs': (global, idx, arr, size, vsync), 'nvn_vsync': global, 'nvn_period': global} with what was found, reason);
+    ({}, why) when main has no table. The reason has '[RED] ' when the table is there but a function's code was not read"""
     rel = relocated(img)
-    calls = icall_table(img, rel, ro_off, data_off) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
+    calls = (icall_table(img, rel, ro_off, data_off)
+             or icall_offset_table(img, rel, text_end, ro_off, data_off)
+             or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC)))
     if not calls: return {}, 'no Unity internal-call table'
     out, why = {}, []
     if TFR in calls:
@@ -174,6 +288,8 @@ def find(img, text_end, ro_off, data_off):
         v = vsync_count(img, calls[VSYNC], text_end)
         if v is not None and v[0] >= data_off: out['qs'] = v; why.append(f'vSyncCount at [[{v[0]:#x}]+{v[2]:#x}] + [[{v[0]:#x}]+{v[1]:#x}] * {v[3]:#x} + {v[4]:#x}')
         else: why.append(f'[RED] vSyncCount getter at {calls[VSYNC]:#x} not read')
+    nv, np = nvn_vsync(img, rel, text_end, ro_off, data_off)
+    if nv is not None: out['nvn_vsync'], out['nvn_period'] = nv, np; why.append(f'NVN vsync at {nv:#x}, period at {np:#x}')
     return out, f'Unity internal calls ({len(calls)}): ' + ', '.join(why)
 
 if __name__ == '__main__':

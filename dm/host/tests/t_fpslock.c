@@ -140,6 +140,11 @@ static void check(int which) {
         if (which != 28) strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
         g_mod[0].unity_target_fps = which == 28 ? 0x4afc868 : 0x8d33de8;
         g_mod[0].unity_qs_ptr = 0x90957d8; g_mod[0].unity_qs_idx = 0x64; g_mod[0].unity_qs_arr = 0x20; g_mod[0].unity_qs_size = 0x100; g_mod[0].unity_qs_vsync = 0x88;
+        if (which == 25 || which == 26 || which == 27) {
+            g_mod[0].unity_nvn_vsync = 0x8d34000; g_mod[0].unity_nvn_period = 0x8d34004;
+            *(int32_t *)(base + 0x8d34000) = which == 26 ? 1 : 2;
+            *(float *)(base + 0x8d34004) = (which == 26 ? 1.0f : 2.0f) / 60.0f;
+        }
         *(uintptr_t *)(base + 0x90957d8) = (uintptr_t)object;
         *(int32_t *)(object + 0x64) = 1; *(uintptr_t *)(object + 0x20) = (uintptr_t)(object + 0x100);   // two levels from object + 0x100: level 1's count at +0x288
         sync = (int32_t *)(object + 0x100 + 0x100 + 0x88); *sync = which == 29 ? 0 : 2; sync[-0x40] = 3;   // and level 0's, which the host must not touch
@@ -210,13 +215,20 @@ static void check(int which) {
         int32_t *t = (int32_t *)(base + 0x8d33de8);
         assert(sync[-0x40] == 3);
         if (which == 25) {   // 60: one vsync; targetFrameRate unset (-1) stays; the game setting 2 again (a scene change) is undone
-            assert(*sync == 1 && *t == -1 && writes == 1);
-            dm_fps_lock_tick(); assert(writes == 1);
-            *sync = 2; dm_fps_lock_tick(); assert(*sync == 1 && writes == 2);
-        } else if (which == 26) {   // 120: still one vsync; the target follows the hold
-            assert(*sync == 1 && *t == 120);
-            test_high = 60; dm_fps_lock_tick(); assert(*sync == 1 && *t == 60);
-        } else if (which == 27) assert(*sync == 2 && *t == -1 && writes == 0);   // no target: left as the game sets them, though the engine limit is there
+            int32_t *nv = (int32_t *)(base + 0x8d34000); float *np = (float *)(base + 0x8d34004);
+            assert(*sync == 1 && *t == -1 && *nv == 1 && fabsf(*np - 1.0f / 60.0f) < 1e-6f && writes == 3);
+            dm_fps_lock_tick(); assert(writes == 3);
+            *sync = 2; dm_fps_lock_tick(); assert(*sync == 1 && writes == 4);
+            *nv = 2; *np = 2.0f / 60.0f; dm_fps_lock_tick(); assert(*nv == 1 && fabsf(*np - 1.0f / 60.0f) < 1e-6f && writes == 6);
+        } else if (which == 26) {   // 120: still one vsync; the target and NVN vSyncPeriod follow the hold even when m_VSyncCount is already 1
+            int32_t *nv = (int32_t *)(base + 0x8d34000); float *np = (float *)(base + 0x8d34004);
+            assert(*sync == 1 && *t == 120 && *nv == 1 && fabsf(*np - 1.0f / 120.0f) < 1e-6f);
+            int w0 = writes; dm_fps_lock_tick(); assert(writes == w0);
+            test_high = 60; dm_fps_lock_tick(); assert(*sync == 1 && *t == 60 && *nv == 1 && fabsf(*np - 1.0f / 60.0f) < 1e-6f);
+            test_high = 120; dm_fps_lock_tick(); assert(*sync == 1 && *t == 120 && *nv == 1 && fabsf(*np - 1.0f / 120.0f) < 1e-6f);
+        } else if (which == 27) {
+            assert(*sync == 2 && *t == -1 && *(int32_t *)(base + 0x8d34000) == 2 && writes == 0);   // no target: left as the game sets them, though the engine limit is there
+        }
         else if (which == 28) assert(*sync == 1 && *unity == 60 && writes == 2);   // the count and the target, each written once
         else assert(*sync == 0 && *t == 60 && writes == 1);   // 29: a count of 0 is the game's choice to pace by targetFrameRate, which is raised
         munmap(base, len); return;

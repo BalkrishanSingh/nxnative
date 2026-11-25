@@ -265,15 +265,40 @@ static int ue_rows(const module_t *m, lock_t *out, int *missing) {
 // the game by the time that really passed (The Rogue Prince of Persia: vSyncCount 2, targetFrameRate -1; the same walk covers the same ground at 30 and 60 fps). The device
 // takes the count only through the setter, so writing the level's count does not change the interval the game asks for: the host's present cap does (hle_nvn.c), as for
 // every engine limit here; the write keeps what the game reads back (QualitySettings.vSyncCount) the same as what it shows
-static struct { uint8_t *base; uint64_t ptr; uint32_t idx, arr, size, vsync; } uq;
+static struct { uint8_t *base; uint64_t ptr, nvn_vsync, nvn_period; uint32_t idx, arr, size, vsync; } uq;
 static void unity_vsync_tick(int target, const char *src) {
-    static int nlog; uint64_t obj = 0, arr = 0; int32_t lvl; uint32_t cur, want = target > 60 ? 1 : 60 / (uint32_t)target;
-    if (!rd((uint64_t)(uintptr_t)(uq.base + uq.ptr), &obj, sizeof obj) || !obj) return;   // not made yet
-    if (!rd(obj + uq.idx, &lvl, sizeof lvl) || lvl < 0 || lvl > 64 || !rd(obj + uq.arr, &arr, sizeof arr) || !arr) return;
-    uint64_t a = arr + (uint64_t)lvl * uq.size + uq.vsync;
-    if (!rd(a, &cur, sizeof cur) || cur == want || cur < 1 || cur > 4) return;   // already set, or 0: the game paces by targetFrameRate instead
-    uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
-    if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
+    static int nlog, nlog_nvn; uint32_t want = target > 60 ? 1 : 60 / (uint32_t)target;
+    if (uq.ptr) {
+        uint64_t obj = 0, arr = 0; int32_t lvl; uint32_t cur;
+        if (rd((uint64_t)(uintptr_t)(uq.base + uq.ptr), &obj, sizeof obj) && obj &&
+            rd(obj + uq.idx, &lvl, sizeof lvl) && lvl >= 0 && lvl <= 64 &&
+            rd(obj + uq.arr, &arr, sizeof arr) && arr) {
+            uint64_t a = arr + (uint64_t)lvl * uq.size + uq.vsync;
+            if (rd(a, &cur, sizeof cur) && cur != want && cur >= 1 && cur <= 4) {   // 0: the game paces by targetFrameRate instead
+                uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+                if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
+            }
+        }
+    }
+    if (uq.nvn_vsync) {
+        uint32_t cur = 0;
+        if (rd((uint64_t)(uintptr_t)(uq.base + uq.nvn_vsync), &cur, sizeof cur) && cur >= 1 && cur <= 4) {
+            int wrote_vsync = 0;
+            if (cur != want) {
+                uint32_t *p = (uint32_t *)(uintptr_t)(uq.base + uq.nvn_vsync);
+                dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+                wrote_vsync = 1;
+            }
+            if (uq.nvn_period) {
+                float pf = target > 60 ? 1.0f / (float)target : (float)want / 60.0f; uint32_t bits, cur_p = 0; memcpy(&bits, &pf, sizeof bits);
+                if (rd((uint64_t)(uintptr_t)(uq.base + uq.nvn_period), &cur_p, sizeof cur_p) && cur_p != bits) {
+                    uint32_t *pp = (uint32_t *)(uintptr_t)(uq.base + uq.nvn_period);
+                    dm_guest_write_prepare(pp, sizeof *pp); __atomic_store_n(pp, bits, __ATOMIC_RELAXED);
+                }
+            }
+            if (wrote_vsync && nlog_nvn < 8) { nlog_nvn++; LOG("main: Unity NVN vSyncCount %u → %u (%d fps; %s)", cur, want, target, src); }
+        }
+    }
 }
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
 static lock_t ue[4], target_lock, monolith_lock, unity_tfr, fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
@@ -298,6 +323,10 @@ static void lock_find(void) {
         if (g_mod[i].unity_qs_ptr && g_mod[i].unity_qs_size) {
             uq.base = g_mod[i].base; uq.ptr = g_mod[i].unity_qs_ptr; uq.idx = g_mod[i].unity_qs_idx; uq.arr = g_mod[i].unity_qs_arr; uq.size = g_mod[i].unity_qs_size; uq.vsync = g_mod[i].unity_qs_vsync;
             LOG("main: Unity QualitySettings at [main+%#llx], vSyncCount at [+%#x] + [+%#x] * %#x + %#x", (unsigned long long)uq.ptr, uq.arr, uq.idx, uq.size, uq.vsync);
+        }
+        if (g_mod[i].unity_nvn_vsync) {
+            uq.base = g_mod[i].base; uq.nvn_vsync = g_mod[i].unity_nvn_vsync; uq.nvn_period = g_mod[i].unity_nvn_period;
+            LOG("main: Unity NVN vSyncCount at main+%#llx, period at main+%#llx", (unsigned long long)uq.nvn_vsync, (unsigned long long)uq.nvn_period);
         }
     }
     fb_find();
