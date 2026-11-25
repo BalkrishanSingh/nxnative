@@ -1,0 +1,42 @@
+# Game profile of TANUKI: Pon's Summer (0100AC602974E000), base game v0 (1.0.28494.20.29), Unity 6000.3.14f1 IL2CPP with FMOD, SDK 21.4.7, NVN.
+# Format: see dm/games/README.md; bring-up and measurements in README.md beside this file.
+
+# ---- Identity ----
+title_id	0100AC602974E000
+program_id	0100AC602974E000
+
+# ---- App ----
+name	TANUKI: Pon's Summer
+ipa	TanukiPonsSummer.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.28494.20.29	main=dcbcc748362529f07cc06b69a654d6e3	subsdk0=92a5f1a1e8d50e4d05b2212f564bf226	sdk=ab3835b2a37b1916e296f27e82dd4e36
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# the NPDM declares 16 MB of system resource (virtual address memory) and main never sets a heap: a 5 GB block with a 4.375 GB alias region, where the game maps its memory itself
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Frame rate ----
+# The game sets QualitySettings.vSyncCount to 2 (30 fps). Unity's internal calls identify the limiter (unity_fps.py), and fps_target 60 unlocks 60 fps while offering 30 fps in the launcher.
+fps_target	60
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0: the pipeline bases made before it runs use the main0_z entries
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	TANUKI: Pon's Summer shaders
