@@ -58,6 +58,31 @@ class FindTest(unittest.TestCase):
         self.assertIsNone(cut)
         self.assertFalse(why.startswith('[RED] '), why)
 
+    def test_unity6000_3_x0_name_and_runtime_sizes(self):
+        # Unity 6000.3 passes "ALLOC_BUCKET" in x0 with config descriptors in x1-x4 and no size immediates
+        def setup6000_3(at):
+            w = [ADRP(0, at, NAME), ADDI(0, 0, NAME & 0xfff), mov(2, 21), mov(3, 22), mov(4, 23), mov(5, 24)]
+            return w + [bl(at + 4 * len(w), CTOR), 0xD65F03C0]
+        cut, why = find(image(setup6000_3))
+        self.assertIsNone(cut)
+        self.assertFalse(why.startswith('[RED] '), why)
+
+    def test_unity6000_3_inlined_name_copy(self):
+        # Unity 6000.3 (TANUKI v196608) inlines BucketAllocator's constructor and copies "ALLOC_BUCKET\0" via ldr xT,[xD,#0] + ldur xT,[xD,#5]
+        for reg in (9, 0):
+            def setup_inlined(at, r=reg):
+                return [ADRP(r, at, NAME), ADDI(r, r, NAME & 0xfff), 0xF940000A | (r << 5), 0xF8405008 | (r << 5), 0xD65F03C0]
+            cut, why = find(image(setup_inlined))
+            self.assertIsNone(cut)
+            self.assertFalse(why.startswith('[RED] '), why)
+
+    def test_other_reg_without_copy_is_red(self):
+        def setup_bad(at):
+            return [ADRP(9, at, NAME), ADDI(9, 9, NAME & 0xfff), bl(at + 8, CTOR), 0xD65F03C0]
+        cut, why = find(image(setup_bad))
+        self.assertIsNone(cut)
+        self.assertTrue(why.startswith('[RED] '), why)
+
     def test_two_references_is_red(self):
         cut, why = find(image(setup, setup))
         self.assertIsNone(cut)

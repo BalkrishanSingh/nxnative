@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Unity's ALLOC_BUCKET BucketAllocator, found in main by its name without a build ID: patch_nso.py cuts its block limit when its reservation is larger than an iPhone can spare.
-Unity's memory manager setup constructs the bucket allocator with its name in x1, the granularity in w2 (16), the bucket count in w3, the block size in w4 (4 MB) and the most
-blocks in w5, then calls the constructor (bl), which reserves (blocks + 1) x block size of address space at once. Unity 2019 passes 255 blocks, a 1 GB region (Subnautica 1.23.83358
-and Subnautica: Below Zero 1.23.55063, Unity 2019.4: the opening commits 20 blocks, and AddMoreBuckets returns false at the limit, so the allocation goes to Unity's other allocators:
-the limit sizes only the reservation); Unity 2020.3 and later pass 1 (Fire Emblem Engage, Patrick's Parabox, Cult of the Lamb, Super Mario RPG and the others on the drives,
-2026-11-09). On a Switch the alias region is 64 GB, on an iPhone 4.375 GB: the limit becomes the most blocks whose reservation fits 256 MB (63 of 4 MB). Platform-limit cut.
+Unity's memory manager setup constructs the bucket allocator with its name in x1 (Unity 6000.3 passes it in x0 with runtime boot.config sizes, or inlines the constructor and copies
+"ALLOC_BUCKET\\0" via ldr xT,[xD,#0] + ldur xT,[xD,#5]), the granularity in w2 (16), the bucket count in w3, the block size in w4 (4 MB) and the most blocks in w5, then calls the
+constructor (bl), which reserves (blocks + 1) x block size of address space at once. Unity 2019 passes 255 blocks, a 1 GB region (Subnautica 1.23.83358 and Subnautica: Below Zero
+1.23.55063, Unity 2019.4: the opening commits 20 blocks, and AddMoreBuckets returns false at the limit, so the allocation goes to Unity's other allocators: the limit sizes only the
+reservation); Unity 2020.3 and later pass 1 (Fire Emblem Engage, Patrick's Parabox, Cult of the Lamb, Super Mario RPG and the others on the drives, 2026-11-09). On a Switch the alias
+region is 64 GB, on an iPhone 4.375 GB: the limit becomes the most blocks whose reservation fits 256 MB (63 of 4 MB). Platform-limit cut.
 Unity 2021 and later pass the sizes in registers from the player's settings (boot.config, one block by default: Super Mario RPG, Monster Train 2, Silksong): no cut, a plain reason.
 It fails closed: the name with more than one reference, or a branch before the call, is a [RED] reason and no cut; no name or a small limit is a plain one.
 Usage on its own: unity_bucket.py <module>... (what it finds in each)"""
@@ -20,6 +21,9 @@ def movz32(u):   # mov wD, #imm (movz, 32-bit): (d, value), or None
     if (u & 0xFF800000) != 0x52800000: return None
     return u & 31, ((u >> 5) & 0xFFFF) << (16 * ((u >> 21) & 3))
 
+def _is_branch(u):
+    return (u & 0x7C000000) == 0x14000000 or (u & 0xFFFFFC1F) in (0xD63F0000, 0xD61F0000) or u == 0xD65F03C0
+
 def find(img, text_end, ro_off, data_off):
     """((offset, original bytes hex, new bytes hex, reason) of the cut, or None, reason); the reason starts '[RED] ' when the setup is there but not read"""
     word = lambda a: struct.unpack_from('<I', img, a)[0]
@@ -32,12 +36,22 @@ def find(img, text_end, ro_off, data_off):
         if any(is_adrp(word(i)) and word(i) & 31 == a[1] and adrp_page(word(i), i) == s & ~0xFFF for i in range(max(0, j - 20), j, 4)): refs.append((j, a[0]))
     if len(refs) != 1: return None, f'[RED] ALLOC_BUCKET: {len(refs)} references, not one'
     j, d = refs[0]
-    if d != 1: return None, f'[RED] ALLOC_BUCKET at {j:#x}: the name is not loaded into x1'
+    # Unity 6000.3 (e.g. TANUKI v196608) can inline BucketAllocator's constructor, copying the 13-byte "ALLOC_BUCKET\0" literal via ldr xT,[xD,#0] + ldur xT,[xD,#5]
+    lo = hi = False
+    for t in range(j + 4, min(text_end, j + 4 + 4 * 8), 4):
+        u = word(t)
+        if _is_branch(u) or (u & 0xFC000000) == 0x94000000: break
+        if ((u >> 5) & 31) == d:
+            if (u & 0xFFFFFC00) == 0xF9400000: lo = True    # ldr xT, [xD, #0]
+            elif (u & 0xFFFFFC00) == 0xF8405000: hi = True  # ldur xT, [xD, #5]
+        if writes(u, d): break
+    if lo and hi: return None, f'ALLOC_BUCKET at {j:#x}: constructor inlined (name copied inline), no cut'
+    if d not in (0, 1): return None, f'[RED] ALLOC_BUCKET at {j:#x}: the name is not loaded into x0/x1'
     last = {}   # register → (offset, value) of its last mov before the call
     for t in range(j + 4, min(text_end, j + 4 + 4 * 16), 4):
         u = word(t)
         if (u & 0xFC000000) == 0x94000000: break                                      # bl the constructor
-        if (u & 0x7C000000) == 0x14000000 or (u & 0xFFFFFC1F) in (0xD63F0000, 0xD61F0000) or u == 0xD65F03C0:
+        if _is_branch(u):
             return None, f'[RED] ALLOC_BUCKET at {j:#x}: a branch before the constructor call'
         m = movz32(u)
         for r in (4, 5):
@@ -45,6 +59,7 @@ def find(img, text_end, ro_off, data_off):
     else: return None, f'[RED] ALLOC_BUCKET at {j:#x}: no constructor call'
     if 4 not in last or 5 not in last or last[4][1] is None or last[5][1] is None:   # Unity 2021 and later: the sizes come from the player's settings (boot.config), one block by default
         return None, f'ALLOC_BUCKET at {j:#x}: sizes set at run time, no cut'
+    if d != 1: return None, f'[RED] ALLOC_BUCKET at {j:#x}: the name is not loaded into x1'
     size, (at, blocks) = last[4][1], last[5]
     if not size or size & (size - 1): return None, f'[RED] ALLOC_BUCKET at {j:#x}: block size {size:#x}'
     want = CAP // size - 1

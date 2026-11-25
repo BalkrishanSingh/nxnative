@@ -15,6 +15,7 @@ dm/host/tests/*	-	host tests
 dm/gfx/tex/tests/*	-	CPU texture tests
 dm/sanitizers/*	-	test sanitizer configuration
 dm/host/hle.h	*:*	HLE and service registration declarations shared by every game
+dm/host/dm.h	*:*	shared host declarations, module metadata and runtime hooks
 dm/host/code_write.h	*:*	runtime code-write alias and changed.tsv helpers shared by cheats and exlaunch plugins
 dm/host/registration.h	*:*	linker registration layout shared by every game and graphics API
 dm/host/hle_table.c	*:*	C library import registrations shared by every game
@@ -118,6 +119,8 @@ dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
 dm/tools/patch_nso.py	*:*	the rewriter: every game's code
+dm/tools/unity_fps.py	*:*	Unity frame-rate limiter discovery in main during rewriting
+dm/tools/unity_bucket.py	*:*	Unity ALLOC_BUCKET reservation limit cut in main during rewriting
 dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter
 dm/tools/nso_*.py	*:*	the rewriter: every game's code
 dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
