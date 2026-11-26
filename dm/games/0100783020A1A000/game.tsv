@@ -1,0 +1,38 @@
+# Game profile of Kynseed (Switch, update 1.0.0.55 = v327680; base game v0 not extracted separately). Plays on the Mac (title, character creation, save load, world exploration, and autosave at 60 fps with sound).
+# Format: see dm/games/README.md
+# MonoGame for the Switch (Microsoft.Xna.Framework over NVN), its C# and the game's compiled to C++ by BRUTE into main (115.2 MB text, 187 MB with rodata/data/bss), SDK 19.3.14, audio through the audio renderer.
+# The shaders are MonoGame effects (MGFX): 64 in main and 37 in Content/*.xnb (101 total, 58 pixel and 43 vertex). The provisional profile's guesses held: no key needed changing.
+
+# ---- Identity ----
+title_id	0100783020A1A000
+program_id	0100783020A1A000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	Kynseed
+ipa	Kynseed.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v327680	1.0.0.55	main=f059f0a7fd3108f454ba17a7f742cf69	sdk=871fb219c95d507fd5b45f667d51f9c1
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Audio/Audio.pkg
+zip_store	.docx:.ogg:.pkg:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource, so the game has no virtual address memory: it sets a 3.14 GB heap (pool - used memory) and allocates from it.
+# The block is 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split (shader_split.py; MonoGame effects) ----
+shader_groups	/Data/=data /Audio/=audio /Graphics/=graphics /Content/=content /PlaceholderGraphics/=placeholdergraph
+shader_note	Kynseed shaders
