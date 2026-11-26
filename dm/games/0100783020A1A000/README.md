@@ -1,6 +1,6 @@
 # Kynseed (`0100783020A1A000`)
 
-Update 1.0.0.55 (`v327680`), SDK 19.3.14. MonoGame for the Switch, as Stardew Valley ([0100E65002BB8000](../0100E65002BB8000/README.md)) and Celeste ([01002B30028F6000](../01002B30028F6000/README.md)): MonoGame's and the game's C# compiled to C++ by BRUTE into `main` (115.2 MB text, 55.6 MB rodata, 14.4 MB data, 1.8 MB bss); audio through the SDK audio renderer; NVN. Modules `main` and `sdk` only. No host or rewriter changes were needed for this profile.
+Update 1.0.0.55 (`v327680`), SDK 19.3.14. MonoGame for the Switch, as Stardew Valley ([0100E65002BB8000](../0100E65002BB8000/README.md)) and Celeste ([01002B30028F6000](../01002B30028F6000/README.md)): MonoGame's and the game's C# compiled to C++ by BRUTE into `main` (115.2 MB text, 55.6 MB rodata, 14.4 MB data, 1.8 MB bss); audio through the SDK audio renderer; NVN. Modules `main` and `sdk` only. No game-specific host or rewriter changes were needed for this profile.
 
 ## Status on the Mac
 
@@ -34,6 +34,10 @@ The provisional profile's guesses held.
 - Launch `Kynseed.app` (or run the `--platform mac` command with `DM_WINDOW=1 DM_AUDIO=1`; add `DM_PRESENT_LINK=0` for lower windowed input latency).
 - The title screen appears after the opening logos (~5–10 s). From the main menu, press A on **Continue** / **Load** (or **New Game** for character creation and the intro) to enter gameplay in Quill.
 - Press `Cmd+Q` to quit cleanly and flush the pipeline archive.
+
+## Found on this game
+
+- [Double-buffered acquire sync returned on a stale fence before the previous frame finished on the GPU](../../../docs/reference/frame-rate.md#double-buffered-acquire-sync-returned-on-a-stale-fence-before-the-previous-frame-finished-on-the-gpu) — fixed stretched terrain atlas tiles (`ser=418`, `2048×2048`) on first entry to new areas.
 
 ## Open
 

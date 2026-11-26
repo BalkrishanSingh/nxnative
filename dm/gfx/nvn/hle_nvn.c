@@ -2118,9 +2118,10 @@ _Static_assert(DM_QUIT_ARCH_MS == MTL_QUIT_ARCH_MS, "a graceful exit gives the p
 // graphics gate: inside it, going to the background meanwhile (dm_gfx_suspend, on the main thread) waited for it, minutes on a first start. It stays host work for the guest scheduler. The lock
 // comes before the gate: a second submission waiting for it must not count as in flight, or the suspend waits for it while the first waits to enter the closed gate holding the lock
 static void sleep_until_ns(uint64_t dl);
+typedef struct { uint64_t ticket, flip_ticket; } nvn_acq_tickets;
 static void nvn_acq_ref(uint64_t handle);
-static uint64_t nvn_acq_unref_take_ticket(uint64_t handle);
-static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket);
+static nvn_acq_tickets nvn_acq_unref_take_tickets(uint64_t handle);
+static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket, uint64_t *flip_ticket);
 #include "nvn_queue.inc"
 NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h) {
     ((queue_t *)q)->submits++;
@@ -2258,7 +2259,8 @@ struct acq_wait {
     win_t *win;           // NULL once finalized or wait completed
     uint64_t avail;       // snapshotted o->avail[*idx] at acquire time
     uint64_t ticket;      // snapshotted o->ticket[*idx] at acquire time (owned until completed, finalized, or freed)
-    uint64_t gpu_fence;   // mtl_last_fence() at acquire time
+    uint64_t flip_ticket; // on a 2-texture swapchain without snapshots, the other slot's present receipt (must finish on GPU before display flip frees *idx)
+    uint64_t gpu_fence;   // mtl_last_fence() at acquire time, updated with published ticket/flip_ticket fences
     unsigned refs;        // held by win->pending_acq, sync_t (fenced == 4), and active waiters
     int paced;            // 1 once pacing (link / sleep / screen / detclock / snap) has completed
     int done;             // 0 = pending, 1 = wait in progress, 2 = completed or abandoned
@@ -2280,26 +2282,28 @@ static void nvn_acq_ref(uint64_t handle) {
     aw->refs++;
     pthread_mutex_unlock(&acq_mu);
 }
-static uint64_t nvn_acq_unref_take_ticket(uint64_t handle) {
-    if (!handle) return 0;
+static nvn_acq_tickets nvn_acq_unref_take_tickets(uint64_t handle) {
+    nvn_acq_tickets out = {0, 0};
+    if (!handle) return out;
     acq_wait_t *aw = (acq_wait_t *)(uintptr_t)handle;
-    uint64_t tk = 0;
     pthread_mutex_lock(&acq_mu);
-    if (!--aw->refs) { tk = aw->ticket; free(aw); }
+    if (!--aw->refs) { out = (nvn_acq_tickets){aw->ticket, aw->flip_ticket}; free(aw); }
     pthread_mutex_unlock(&acq_mu);
-    return tk;
+    return out;
 }
-static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket) {
-    if (!handle) { *gpu_fence = 0; *ticket = 0; return; }
+static void nvn_acq_snapshot(uint64_t handle, uint64_t *gpu_fence, uint64_t *ticket, uint64_t *flip_ticket) {
+    if (!handle) { *gpu_fence = 0; *ticket = 0; if (flip_ticket) *flip_ticket = 0; return; }
     acq_wait_t *aw = (acq_wait_t *)(uintptr_t)handle;
     pthread_mutex_lock(&acq_mu);
     *gpu_fence = aw->gpu_fence;
     *ticket = aw->ticket;
+    if (flip_ticket) *flip_ticket = aw->flip_ticket;
     pthread_mutex_unlock(&acq_mu);
 }
 static void acq_wait_unref(acq_wait_t *aw) {
-    uint64_t tk = nvn_acq_unref_take_ticket((uintptr_t)aw);
-    if (tk) nvn_queue_present_release(tk);
+    nvn_acq_tickets t = nvn_acq_unref_take_tickets((uintptr_t)aw);
+    if (t.ticket) nvn_queue_present_release(t.ticket);
+    if (t.flip_ticket) nvn_queue_present_release(t.flip_ticket);
 }
 static int acq_pace_ready(const win_t *o, uint64_t at) {
     if (!dm_detclock_enabled()) {
@@ -2384,6 +2388,17 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
     pthread_mutex_unlock(&acq_mu);
     return 1;
 }
+static int acq_wait_receipt(uint64_t tk, int full_present, uint64_t timeout_ns, uint64_t deadline, int *waited, uint64_t *gf) {
+    if (!tk) return 1;
+    if (full_present ? !nvn_queue_present_ready(tk) : !nvn_queue_present_fence_ready(tk, NULL)) *waited = 1;
+    uint64_t rem = acq_rem_ns(timeout_ns, deadline), w0 = now_ns(), f = 0;
+    int ok = full_present ? nvn_queue_present_wait_timeout(tk, rem) : nvn_queue_present_fence_wait_timeout(tk, rem, &f);
+    if (!ok) return 0;
+    atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
+    if (full_present) nvn_queue_present_fence_ready(tk, &f);
+    if (f > *gf) *gf = f;
+    return 1;
+}
 static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64_t *gpu_fence_out) {
     uint64_t start = now_ns();
     uint64_t deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
@@ -2408,20 +2423,21 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
     }
     aw->done = 1;
     win_t *o = aw->win;
-    uint64_t at = aw->avail, tk = aw->ticket, gf = aw->gpu_fence;
+    uint64_t at = aw->avail, tk = aw->ticket, flip_tk = aw->flip_ticket, gf = aw->gpu_fence;
     int paced = aw->paced;
     pthread_mutex_unlock(&acq_mu);
     if (gpu_fence_out) *gpu_fence_out = gf;
 
     if (!o) {
         pthread_mutex_lock(&acq_mu);
-        uint64_t drop = aw->ticket; aw->ticket = 0; aw->done = 2;
+        uint64_t drop = aw->ticket, drop_flip = aw->flip_ticket; aw->ticket = 0; aw->flip_ticket = 0; aw->done = 2;
         pthread_cond_broadcast(&acq_cv);
         pthread_mutex_unlock(&acq_mu);
         if (drop) nvn_queue_present_release(drop);
+        if (drop_flip) nvn_queue_present_release(drop_flip);
         return 1;
     }
-    if (!timeout_ns && ((!paced && !acq_pace_ready(o, at)) || (tk && !nvn_queue_present_ready(tk)))) {
+    if (!timeout_ns && ((!paced && !acq_pace_ready(o, at)) || (tk && !nvn_queue_present_ready(tk)) || (flip_tk && !nvn_queue_present_fence_ready(flip_tk, NULL)))) {
         pthread_mutex_lock(&acq_mu);
         aw->done = 0;
         pthread_cond_broadcast(&acq_cv);
@@ -2431,7 +2447,7 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
 
     int ok = 1;
     if (!paced) {
-        uint64_t rem = timeout_ns == UINT64_MAX ? UINT64_MAX : !timeout_ns ? 0 : now_ns() >= deadline ? 0 : deadline - now_ns();
+        uint64_t rem = acq_rem_ns(timeout_ns, deadline);
         ok = acq_pace_do(o, at, rem, deadline, waited);
         if (ok) {
             pthread_mutex_lock(&acq_mu);
@@ -2439,21 +2455,18 @@ static int acq_wait_run(acq_wait_t *aw, uint64_t timeout_ns, int *waited, uint64
             pthread_mutex_unlock(&acq_mu);
         }
     }
-    if (ok && tk) {
-        if (!nvn_queue_present_ready(tk)) *waited = 1;
-        uint64_t rem = timeout_ns == UINT64_MAX ? UINT64_MAX : !timeout_ns ? 0 : now_ns() >= deadline ? 0 : deadline - now_ns();
-        uint64_t w0 = now_ns();
-        ok = nvn_queue_present_wait_timeout(tk, rem);
-        if (ok) atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0);
-    }
+    if (ok && tk) ok = acq_wait_receipt(tk, 1, timeout_ns, deadline, waited, &gf);
+    if (ok && flip_tk) ok = acq_wait_receipt(flip_tk, 0, timeout_ns, deadline, waited, &gf);
 
-    uint64_t release_tk = 0;
+    uint64_t release_tk = 0, release_flip = 0;
     pthread_mutex_lock(&acq_mu);
-    if (ok) { release_tk = aw->ticket; aw->ticket = 0; aw->win = NULL; aw->done = 2; }
+    if (ok) { release_tk = aw->ticket; aw->ticket = 0; release_flip = aw->flip_ticket; aw->flip_ticket = 0; aw->gpu_fence = gf; aw->win = NULL; aw->done = 2; }
     else aw->done = 0;
     pthread_cond_broadcast(&acq_cv);
     pthread_mutex_unlock(&acq_mu);
+    if (ok && gpu_fence_out) *gpu_fence_out = gf;
     if (release_tk) nvn_queue_present_release(release_tk);
+    if (release_flip) nvn_queue_present_release(release_flip);
     return ok;
 }
 NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsync *s, int *idx) {
@@ -2469,7 +2482,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     acq_wait_t *prev = (acq_wait_t *)o->pending_acq;
     o->pending_acq = NULL;
     pthread_mutex_unlock(&acq_mu);
-    if (prev) { int dummy = 0; acq_wait_run(prev, UINT64_MAX, &dummy, NULL); acq_wait_unref(prev); }
+    if (prev) { int dummy = 0; uint64_t prev_gf = 0; acq_wait_run(prev, UINT64_MAX, &dummy, &prev_gf); acq_wait_unref(prev); if (prev_gf) mtl_wait_acq(prev_gf, UINT64_MAX); }
 
     int n = window_active(o);
     *idx = n ? o->next++ % n : 0;
@@ -2478,15 +2491,21 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
         rt_acquire(rt_period_ns(o, period));
     }
     // Snapshot this slot's earliest display-release time and take ownership of its previous present receipt now, before a concurrent present thread can enqueue a new present for *idx
-    uint64_t at = 0, tk = 0;
+    uint64_t at = 0, tk = 0, flip_tk = 0;
     pthread_mutex_lock(&acq_mu);
     if (*idx >= 0 && *idx < 4) { at = o->avail[*idx]; tk = o->ticket[*idx]; o->ticket[*idx] = 0; }
     pthread_mutex_unlock(&acq_mu);
+    // On a 2-texture swapchain (double buffering without snapshot pipelining), slot *idx stays on the display until the other slot's present finishes on the GPU and flips.
+    // Retain that other slot's receipt so nvnSyncWait waits for its published GPU fence even if the queue worker has not finished encoding it yet (e.g. during first-time texture uploads).
+    if (n == 2 && !mtl_snap_on() && (*idx == 0 || *idx == 1))
+        flip_tk = nvn_queue_present_retain_from(&o->ticket[1 - *idx], &acq_mu);
 
     if (!s) {
-        int dummy = 0;
+        int dummy = 0; uint64_t gf = 0;
         acq_pace_do(o, at, UINT64_MAX, UINT64_MAX, &dummy);
-        if (tk) { uint64_t w0 = now_ns(); nvn_queue_present_wait(tk); nvn_queue_present_release(tk); atomic_fetch_add(&g_pq_wait_ns, now_ns() - w0); }
+        if (tk) { acq_wait_receipt(tk, 1, UINT64_MAX, UINT64_MAX, &dummy, &gf); nvn_queue_present_release(tk); }
+        if (flip_tk) { acq_wait_receipt(flip_tk, 0, UINT64_MAX, UINT64_MAX, &dummy, &gf); nvn_queue_present_release(flip_tk); }
+        if (gf) mtl_wait_acq(gf, UINT64_MAX);
         return NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS;
     }
 
@@ -2495,6 +2514,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
     aw->win = o;
     aw->avail = at;
     aw->ticket = tk;
+    aw->flip_ticket = flip_tk;
     aw->gpu_fence = mtl_last_fence();
     aw->refs = 2;   // 1 for win->pending_acq, 1 for sync_t
     pthread_mutex_lock(&acq_mu);
@@ -2506,7 +2526,7 @@ NVN(nvnWindowAcquireTexture, NVNwindowAcquireTextureResult, NVNwindow *w, NVNsyn
 // The older API (NVN 53, Super Mario 3D World + Bowser's Fury): the queue waits for the texture on the GPU and no sync object is handed out. The host replays in submission order, so later commands already come after earlier presents; the same as WindowAcquireTexture without a sync object
 NVN(nvnWindowFinalize, void, NVNwindow *w) {
     win_t *o = (win_t *)w;
-    uint64_t drop[5] = {0}; int nd = 0;
+    uint64_t drop[6] = {0}; int nd = 0;
     pthread_mutex_lock(&acq_mu);
     acq_wait_t *aw = (acq_wait_t *)o->pending_acq;
     if (aw) {
@@ -2514,6 +2534,7 @@ NVN(nvnWindowFinalize, void, NVNwindow *w) {
         if (aw->done == 0) {
             aw->done = 2; aw->win = NULL;
             if (aw->ticket) { drop[nd++] = aw->ticket; aw->ticket = 0; }
+            if (aw->flip_ticket) { drop[nd++] = aw->flip_ticket; aw->flip_ticket = 0; }
             pthread_cond_broadcast(&acq_cv);
         }
         o->pending_acq = NULL;

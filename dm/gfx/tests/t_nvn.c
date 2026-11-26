@@ -1467,6 +1467,28 @@ int main(void) {
         NVNsyncWaitResult r_ref = P(nvnSyncWait)(&s_acq, UINT64_MAX);
         EXPECT("re-fenced acquire sync waits cleanly", 1, r_ref == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_ref == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
         P(nvnQueueFinish)(&q);
+
+        // (4) Double-buffered 2-texture swapchain: acquiring the other slot while the previous frame's present is still queued behind an unsignaled event
+        // must not satisfy nvnSyncWait(0) until that other slot's present receipt publishes and its GPU fence completes
+        ev_mem[0] = 0;
+        int fidx0 = -1, fidx1 = -1;
+        P(nvnWindowAcquireTexture)(&win, &s_acq, &fidx0);
+        P(nvnSyncWait)(&s_acq, UINT64_MAX);
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferWaitEvent)(&cb, &ev, NVN_EVENT_WAIT_MODE_EQUAL, 1);
+        NVNcommandHandle h_flip = P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnQueueSubmitCommands)(&q, 1, &h_flip);
+        P(nvnQueuePresentTexture)(&q, &win, fidx0);
+        P(nvnWindowAcquireTexture)(&win, &s_acq, &fidx1);
+        EXPECT("2-texture swapchain rotates to other slot", 1, fidx1 == 1 - fidx0);
+        EXPECT("2-texture acquire SyncWait(0) waits while other slot present is unpublished", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 0));
+        EXPECT("2-texture acquire SyncWait(1ms) expires while other slot present is unpublished", NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED, P(nvnSyncWait)(&s_acq, 1000000ull));
+        P(nvnQueueWaitSync)(&q, &s_acq);
+        P(nvnEventSignal)(&ev, NVN_EVENT_SIGNAL_MODE_WRITE, 1);
+        NVNsyncWaitResult r_flip = P(nvnSyncWait)(&s_acq, 5000000000ull);
+        EXPECT("2-texture acquire SyncWait completes once other slot present publishes", 1, r_flip == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_flip == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+        EXPECT("2-texture acquire SyncWait(0) signaled after completion", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&s_acq, 0));
+        P(nvnQueueFinish)(&q);
         P(nvnSyncFinalize)(&s_acq);
         P(nvnWindowFinalize)(&win);
         P(nvnEventFinalize)(&ev);

@@ -1,11 +1,16 @@
 // Guest queue completion is distinct from a physical Metal submission fence.
 #pragma once
+#include <pthread.h>
 #include "nvn_obj.h"
 void nvn_queue_submit(queue_t *q, int n, const uint64_t *handles);
 uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4]);
 void nvn_queue_present_wait(uint64_t ticket);
 int nvn_queue_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns);
 int nvn_queue_present_ready(uint64_t ticket);
+// Retain a present receipt stored in a caller-guarded slot while obeying strict nq_mu -> slot_mu lock order.
+uint64_t nvn_queue_present_retain_from(uint64_t *slot, pthread_mutex_t *slot_mu);
+int nvn_queue_present_fence_ready(uint64_t ticket, uint64_t *fence_out);
+int nvn_queue_present_fence_wait_timeout(uint64_t ticket, uint64_t timeout_ns, uint64_t *fence_out);
 void nvn_queue_present_release(uint64_t ticket);
 // Unit tests: while held (on=1), replay takes no queued work, so a test can change state between a submit or QueuePresent and its replay; work already replaying finishes
 void nvn_queue_test_hold(int on);
