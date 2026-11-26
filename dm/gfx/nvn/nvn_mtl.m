@@ -20762,17 +20762,21 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
         return d;
     }
     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
-        || s.pixelFormat != d.pixelFormat || s3 != d3) {
+        || s.pixelFormat != d.pixelFormat || s.sampleCount != d.sampleCount) {
         RED_ONCE(33, "texture→texture copy case not implemented: %dx%dx%d→%dx%dx%d flags %#x format %lu→%lu 3D %d→%d", c->sr.width, c->sr.height, c->sr.depth, c->dr.width, c->dr.height, c->dr.depth,
                  c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3);
         return nil;
     }
     id<MTL4ComputeCommandEncoder> b = blit();
-    if (s3)
+    if (s3 && d3)
         enc_b_copy_texture(b, s, 0, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, c->sr.zoffset), MTLSizeMake(c->sr.width, c->sr.height, nz), d, 0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, c->dr.zoffset));
     else
-        for (int z = 0; z < nz; z++)
-            enc_b_copy_texture(b, s, sz0 + c->sr.zoffset + z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, 0), MTLSizeMake(c->sr.width, c->sr.height, 1), d, dz0 + c->dr.zoffset + z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, 0));
+        for (int z = 0; z < nz; z++) {
+            unsigned ss = s3 ? 0 : sz0 + c->sr.zoffset + z, ds = d3 ? 0 : dz0 + c->dr.zoffset + z;
+            NSUInteger sz = s3 ? (NSUInteger)(c->sr.zoffset + z) : 0, dz = d3 ? (NSUInteger)(c->dr.zoffset + z) : 0;
+            enc_b_copy_texture(b, s, ss, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, sz), MTLSizeMake(c->sr.width, c->sr.height, 1),
+                               d, ds, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, dz));
+        }
     // Diagnostic DM_NVN_T2T_TRACE=WxH:file: after each copy into an RGBA16F texture of that size, copy the result once more into a trace buffer on the GPU timeline (frame numbers kept on the CPU side); after 240 copies write the file
     { static int on = -1; static uint32_t tw, th; static const char *tf; static id<MTLBuffer> tb; static int tn; static uint64_t tfr[240], from;
       if (on < 0) { const char *e = getenv("DM_NVN_T2T_TRACE"), *fe = getenv("DM_NVN_T2T_FROM"); on = e && sscanf(e, "%ux%u", &tw, &th) == 2 && (tf = strchr(e, ':')) && *++tf; from = fe ? strtoull(fe, NULL, 10) : 0; }

@@ -1529,6 +1529,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** such a copy, either way between the two formats, goes through a staging buffer kept from copy to copy: the 32-bit float depth is copied out of the source with `MTLBlitOptionDepthFromDepthStencil` and into the destination's depth plane the same way (`nvn_mtl.m`, the texture copy).
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (Frostbite): from the title on.
 
+### Slice copies between 3D and 2D textures
+
+- **Symptom:** `[RED] texture→texture copy case not implemented: 384x256x1→384x256x1 flags 0 format 92→92 3D 1→0`.
+- **Cause:** the game copies a 2D slice out of a 3D texture into a 2D texture of the same size and pixel format (`MTLPixelFormatRG11B10Float`, 92). `copy_t2t_enc` in `nvn_mtl.m` rejected any copy with `s3 != d3`, even though Metal's `copyFromTexture` supports copying `depth = 1` slices between 3D textures (`slice = 0`, `z = zoffset + z`) and 2D / 2D-array textures (`slice = z0 + zoffset + z`, `z = 0`) when dimensions, format, and sample count match.
+- **Fix:** allow `s3 != d3` in `copy_t2t_enc` (`nvn_mtl.m`) when dimensions, pixel format, and sample count match, keeping the single 3D-to-3D volume blit for `s3 && d3` and looping slice-by-slice with per-endpoint slice/z mapping otherwise.
+- **Found on:** [Core Keeper](../../dm/games/010070201D1BA000/README.md) (Unity 6000.0.59f2 IL2CPP): from the title on.
+
 ### Depth plane copies on the encode thread
 
 - **Symptom:** `FATAL deferred encoding: DmRecEnc has no stand-in for -copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:` with Metal encoding on its own thread (`DM_NVN_ENC_THREAD=1`, the default on iOS), at the first [depth plane copy](#depth-plane-copies-between-depth-formats).
