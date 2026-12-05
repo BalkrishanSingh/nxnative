@@ -1,0 +1,41 @@
+# Tape to Tape 1.0.2, Unity 6000.0.79f1 IL2CPP, FMOD, Nintendo SDK 21.4.11.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100D830204E0000
+program_id	0100D830204E0000
+
+# ---- App ----
+name	Tape to Tape
+ipa	TapeToTape.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=4fa39b7300b950f465227b7266d19534	subsdk0=ad9ab2f4d3a3f5beff99d002777afa57	sdk=f1dac4718472539c213a4892547608a5
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Arena.bank
+zip_store	.0:.bank:.bundle:.dat:.mp4:.png:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The initial 15 s check boot reached
+# alias +1.70 GB, and a 24.7 min gameplay run mapped up to 2.26 GB live while its
+# alias virtual-address high-water mark reached +4.51 GB (exceeding the provisional
+# 4.375 GiB alias region). Give 8 GiB of alias VA space.
+mem_reserve	0x228000000
+mem_alias	0x200000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Tape to Tape shaders
+
+# ---- Graphics ----
+# Match the game's near-zero NVN depth mode when prebuilding pipelines.
+depth_mode	zero
