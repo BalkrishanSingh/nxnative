@@ -1,0 +1,33 @@
+# Vagante for Switch, update 1.0.2. See dm/games/README.md for the profile format.
+
+# ---- Identity ----
+title_id	01005010150CA000
+program_id	01005010150CA000
+
+# ---- App ----
+name	Vagante
+ipa	Vagante.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=47ec45fd6afb219d011eee40298c0da3	sdk=2d369d9999e3e10e665106f840ffff9b
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data.vra
+zip_store	.json:.raw:.vra:.metallib
+
+# ---- Memory ----
+# main has 563.4 MiB of bss and the NPDM declares 0 MB of system resource
+# (IsVirtualAddressMemoryEnabled is false). Heap request fits in 2.75 GiB.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Vagante shaders
