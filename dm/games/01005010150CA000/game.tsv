@@ -1,4 +1,4 @@
-# Vagante for Switch, update 1.0.2. See dm/games/README.md for the profile format.
+# Vagante for Switch, updates 1.0.2 and 1.1.1. See dm/games/README.md for the profile format.
 
 # ---- Identity ----
 title_id	01005010150CA000
@@ -11,8 +11,9 @@ app_category	public.app-category.games
 
 # ---- Versions ----
 build	v131072	1.0.2	main=47ec45fd6afb219d011eee40298c0da3	sdk=2d369d9999e3e10e665106f840ffff9b
-package	v131072
-shader_versions	v131072
+build	v327680	1.1.1	main=6b42889017d03969c01e738ded9a9084	sdk=8618895246b420329b77746b960a66ab
+package	v327680
+shader_versions	v327680
 
 # ---- Files ----
 modules	main sdk
