@@ -496,6 +496,15 @@ void main() {
             msl = Path(r[0]).read_text()
             self.assertIn('dm_trunc', msl)
             self.assertIn('dm_bias', msl)
+        # GLSL ES 1.00 shaders (Star of Providence) also define helpers named after ES 3.00 built-ins (`round`).
+        es100_src = (b'precision mediump float;\n'
+                     b'varying vec2 uv;\n'
+                     b'float round(float v) { return sign(v) * floor(abs(v) + 0.5); }\n'
+                     b'void main() { gl_FragColor = vec4(round(uv.x)); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(es100_src, 'frag', '0236' + 'b' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            self.assertIn('dm_round', Path(r[0]).read_text())
         # Variables named `bias` and built-in `trunc` in modern GLSL stay untouched.
         var_src = '#version 330\nvoid main() { float bias = 1.0; float y = trunc(bias); }\n'
         self.assertEqual(gl_shaders.fixups(var_src, 'frag'), var_src)
@@ -504,6 +513,71 @@ void main() {
         fixed = gl_shaders.fixups(clash, 'frag')
         self.assertIn('float dm_bias_1(float x)', fixed)
         self.assertIn('dm_bias_1(dm_bias)', fixed)
+
+    def test_default_point_size(self):
+        # Vertex shader without gl_PointSize gets a default [[point_size]] = 1.0 so GL_POINTS is well-defined in Metal.
+        no_ps = b'attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        with_ps = b'attribute vec4 pos;\nvoid main() { gl_Position = pos; gl_PointSize = 4.0; }\n'
+        early_ret = (b'#version 320 es\nin vec4 pos;\n'
+                     b'void main() { gl_Position = pos; if (pos.x < 0.0) return; gl_Position.y = 1.0; }\n')
+        with_clip = (b'#version 450 core\nlayout(location = 0) in vec4 pos;\n'
+                     b'void main() { gl_Position = pos; gl_ClipDistance[0] = pos.x; }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            r1 = gl_shaders.translate(no_ps, 'vert', '0237' + 'a' * 12, tmp)
+            self.assertIsInstance(r1, tuple, r1)
+            msl1 = Path(r1[0]).read_text()
+            self.assertEqual(msl1.count('[[point_size]]'), 1)
+            self.assertIn('float _dm_gl_point_size [[point_size]];', msl1)
+            self.assertIn('._dm_gl_point_size = 1.0;', msl1)
+
+            r2 = gl_shaders.translate(with_ps, 'vert', '0237' + 'b' * 12, tmp)
+            self.assertIsInstance(r2, tuple, r2)
+            msl2 = Path(r2[0]).read_text()
+            self.assertEqual(msl2.count('[[point_size]]'), 1)
+            self.assertNotIn('_dm_gl_point_size', msl2)
+
+            r3 = gl_shaders.translate(early_ret, 'vert', '0237' + 'c' * 12, tmp)
+            self.assertIsInstance(r3, tuple, r3)
+            msl3 = Path(r3[0]).read_text()
+            self.assertEqual(msl3.count('[[point_size]]'), 1)
+            self.assertIn('._dm_gl_point_size = 1.0;', msl3)
+
+            r4 = gl_shaders.translate(with_clip, 'vert', '0237' + 'd' * 12, tmp)
+            self.assertIsInstance(r4, tuple, r4)
+            msl4 = Path(r4[0]).read_text()
+            self.assertIn('[[clip_distance]]', msl4)
+            self.assertEqual(msl4.count('[[point_size]]'), 1)
+            self.assertIn('._dm_gl_point_size = 1.0;', msl4)
+
+            # Verify all variants compile with Apple's Metal compiler.
+            gl_shaders.metallib([r1[0], r2[0], r3[0], r4[0]], tmp, 'macosx', [gl_shaders.MAC_MIN_FLAG])
+
+        # Layered vertex shaders must not receive [[point_size]] (Metal rejects combining both on non-point pipelines).
+        layered = ('struct gl_x_v_out\n{\n    float4 gl_Position [[position]];\n    uint gl_Layer [[render_target_array_index]];\n};\n'
+                   'vertex gl_x_v_out gl_x_v()\n{\n    gl_x_v_out out = {};\n    return out;\n}\n')
+        self.assertEqual(gl_shaders.default_point_size(layered, 'gl_x_v'), layered)
+
+        # void vertex shaders (no output struct) are left untouched.
+        void_vs = 'vertex void gl_x_v()\n{\n    return;\n}\n'
+        self.assertEqual(gl_shaders.default_point_size(void_vs, 'gl_x_v'), void_vs)
+
+        # Multiple returns (including unbraced if) are brace-wrapped, and functions after the entry point are untouched.
+        multi = ('struct other_out\n{\n    float ps [[point_size]];\n};\n'
+                 'struct gl_x_v_out\n{\n    float4 gl_Position [[position]];\n};\n'
+                 'vertex gl_x_v_out gl_x_v()\n{\n    gl_x_v_out out = {};\n'
+                 '    if (true)\n        return out;\n    return out;\n}\n'
+                 'static inline gl_x_v_out helper()\n{\n    gl_x_v_out h = {};\n    return h;\n}\n')
+        rewritten = gl_shaders.default_point_size(multi, 'gl_x_v')
+        self.assertIn('float _dm_gl_point_size [[point_size]];', rewritten)
+        self.assertEqual(rewritten.count('out._dm_gl_point_size = 1.0;'), 2)
+        self.assertNotIn('h._dm_gl_point_size', rewritten)
+        self.assertIn('if (true)\n        {\n            out._dm_gl_point_size = 1.0;\n            return out;\n        }', rewritten)
+
+        # Mixed return expressions (one non-identifier return) bail out cleanly rather than leaving [[point_size]] uninitialized.
+        mixed = ('struct gl_x_v_out\n{\n    float4 gl_Position [[position]];\n};\n'
+                 'vertex gl_x_v_out gl_x_v()\n{\n    gl_x_v_out out = {};\n'
+                 '    if (true) return {};\n    return out;\n}\n')
+        self.assertEqual(gl_shaders.default_point_size(mixed, 'gl_x_v'), mixed)
 
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'

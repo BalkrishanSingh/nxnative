@@ -197,7 +197,7 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
 
 # Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
 METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
-# Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
+# Built-ins added after desktop GLSL 1.20 / GLSL ES 1.00: legacy shaders may define helpers with these names (30XX defines trunc, Star of Providence defines round), which clash after promotion.
 NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
 
 def rename_user_functions(t, names):
@@ -213,11 +213,11 @@ def rename_user_functions(t, names):
         t = re.sub(rf'(?<!\.)\b{name}\b(?=\s*\()', new, t)
     return t
 
-def fixups(t, stage, renamed=None, desktop_legacy=False):
+def fixups(t, stage, renamed=None, legacy=False):
     if renamed is None: renamed = {}
     t = empty_declarations(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
-    t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
+    t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
     t = rename_identifier(t, 'sampler', 'dm_sampler', renamed)
     if stage == 'vert': t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FrontColor\s*;', 'gl_FrontColor', 'dm_Color', 'out vec4 dm_Color;')
@@ -517,10 +517,19 @@ def explicitly_bound_blocks(text):
     return {name for before, after, name in re.findall(pattern, text) if re.search(r'\bbinding\s*=', before or after)}
 
 
+def vertex_entry_body(msl, entry):
+    """Return (signature_match, body_end) for a top-level Metal vertex entry function, or (None, 0)."""
+    signature = re.search(rf'(?m)^vertex (\w+) {re.escape(entry)}\((.*)\)$', msl)
+    if not signature:
+        return None, 0
+    end = re.search(r'(?m)^\}', msl[signature.end():])
+    return (signature, signature.end() + end.end()) if end else (None, 0)
+
+
 def mask_clip_distances(msl, entry):
     """Keep Metal's user clipping but send a positive distance for each disabled GL plane."""
     clip = re.search(r'\bfloat (\w+)(?:\s*\[\s*(\d+)\s*\])?\s*\[\[clip_distance\]\](?:\s*\[\s*(\d+)\s*\])?;', msl)
-    signature = re.search(rf'(?m)^vertex [^\n]*\b{entry}\((.*)\)$', msl)
+    signature, body_end = vertex_entry_body(msl, entry)
     if not clip or not signature:
         return None
     name, before, after = clip.groups()
@@ -535,12 +544,39 @@ def mask_clip_distances(msl, entry):
                      f'if (!({mask} & (1u << i))) {value}[i] = 1.0;')
         else:
             guard = f'if (!({mask} & 1u)) {value} = 1.0;'
-        return f'{indent}{guard}\n{match[0]}'
+        return f'{indent}{{\n{indent}    {guard}\n{indent}    return {result};\n{indent}}}'
 
     # Slot 0 holds shader arguments. Vertex attributes use slots 15 through 30.
-    args = signature[1] + (', ' if signature[1] else '') + f'constant uint& {mask} [[buffer(1)]]'
-    body, returns = re.subn(r'(?m)^([ \t]*)return (\w+);', guarded_return, msl[signature.end():])
-    return msl[:signature.start(1)] + args + ')' + body if returns else None
+    args = signature[2] + (', ' if signature[2] else '') + f'constant uint& {mask} [[buffer(1)]]'
+    body, returns = re.subn(r'(?m)^([ \t]*)return (\w+);', guarded_return, msl[signature.end():body_end])
+    return msl[:signature.start(2)] + args + ')' + body + msl[body_end:] if returns else None
+
+
+def default_point_size(msl, entry):
+    """Metal leaves point size undefined on MTLPrimitiveTypePoint when a vertex shader has no [[point_size]] output."""
+    signature, body_end = vertex_entry_body(msl, entry)
+    if not signature or signature[1] == 'void':
+        return msl
+    out_struct = re.search(rf'(?m)^struct {re.escape(signature[1])}\n\{{(.*?)\n\}};', msl, re.S)
+    if not out_struct or '[[position]]' not in out_struct[1] or out_struct.end(1) >= signature.end():
+        return msl
+    if '[[point_size]]' in out_struct[1] or '[[render_target_array_index]]' in out_struct[1]:
+        return msl
+    field = '_dm_gl_point_size'
+    while re.search(rf'\b{field}\b', msl):
+        field += '_'
+    body_start = signature.end()
+    body_slice = msl[body_start:body_end]
+    all_returns = re.findall(r'\breturn\b[^;]*;', body_slice)
+    body, returns = re.subn(
+        r'(?m)^([ \t]*)return (\w+);',
+        rf'\1{{\n\1    \2.{field} = 1.0;\n\1    return \2;\n\1}}',
+        body_slice,
+    )
+    if not returns or returns != len(all_returns):
+        return msl
+    insert_at = out_struct.end(1)
+    return msl[:insert_at] + f'\n    float {field} [[point_size]];' + msl[insert_at:body_start] + body + msl[body_end:]
 
 # The game's names that the rewrite renames (es100, fixups): the table rows give them back as the game wrote them, since the host finds attributes, uniforms and samplers by the
 # game's name (glGetAttribLocation, glGetUniformLocation); the key is the hash of the game's own source
@@ -606,7 +642,7 @@ def translate(src, stage, key, tmp):
     pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
-    fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
+    fixed = fixups(pre, stage, renamed, legacy=legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
@@ -642,6 +678,8 @@ def translate(src, stage, key, tmp):
     if clip:
         m = mask_clip_distances(m, f'gl_{key}_v')
         if m is None: return 'could not bind the OpenGL clip-distance mask'
+    if stage == 'vert':
+        m = default_point_size(m, f'gl_{key}_v')
     open(msl, 'w').write(m)
     ids = {n: int(i) for n, i in re.findall(r'\b(\w+)\s+\[\[id\((\d+)\)\]\]', m)}
     nargs = max(ids.values(), default=-1) + 1
