@@ -86,16 +86,38 @@ MiB = 1 << 20
 SDK_VERSION = re.compile(rb'(?i)NintendoSDK_nnSdk-(?:[a-z]+_)?([0-9_]+)')   # SDK 12 spells it NintendoSdk_, SDK 16 NintendoSDK_; the Switch 2's SDKs name a variant (nnSdk-Generic_22_2_0, loader.c dm_sdk_major)
 
 
+CONTROL_BYTE = re.compile(rb'[\x00-\x08\x0b\x0e-\x1f\x7f]')
+COMPRESSED_GLSL_WINDOW = 4096   # how far past a compressed #version header to look for void main()
+
+
 def glsl_sources(img):
     """Complete embedded GLSL strings, rather than a compiler's language preamble. Snowdrop ships a #version header with typedefs but no entry point, even when it uses only archived shaders.
-    Three Houses embeds nine complete boot shaders. NRO callers that assemble shaders dynamically are detected separately by their glslcCompile import (build_sources)."""
-    return sum(bool(re.search(GL_ENTRY, s)) for s in re.findall(rb'#version [^\0]*', img))
+    Three Houses embeds nine complete boot shaders; DXLib games (Crimzon Clover World Explosion) embed LZSS-compressed GLSL whose back-reference tokens contain NUL bytes before void main().
+    NRO callers that assemble shaders dynamically are detected separately by their glslcCompile import (build_sources)."""
+    hits = [m.start() for m in re.finditer(rb'#version ', img)]
+    total = 0
+    seen_end = 0
+    for i, pos in enumerate(hits):
+        if pos < seen_end:
+            continue
+        end = img.find(b'\0', pos)
+        prefix = img[pos:] if end < 0 else img[pos:end]
+        if re.search(GL_ENTRY, prefix):
+            total += 1
+            seen_end = len(img) if end < 0 else end
+        elif end >= 0 and CONTROL_BYTE.search(prefix):
+            bound = min(pos + COMPRESSED_GLSL_WINDOW, hits[i + 1] if i + 1 < len(hits) else len(img))
+            if re.search(GL_ENTRY, img[end:bound]):
+                total += 1
+        else:
+            seen_end = len(img) if end < 0 else end
+    return total
 
 
 def glsl_text(head):
     """Whether a file's first bytes can be GLSL source: text, with no control byte. Turrican Anthology Vol. I's shaders/*.vert and *.frag are, and it hands them to glslcCompile. Skyward Sword HD's
     Shaders/Dummy.vert and Dummy.frag are AES-CTR ciphertext (7.99 bits per byte) that its main decrypts and compiles only when Shaders.arc.gz lacks a program, so their extension says nothing."""
-    return bool(head) and not re.search(rb'[\x00-\x08\x0b\x0e-\x1f\x7f]', head)
+    return bool(head) and not CONTROL_BYTE.search(head)
 
 
 def nso(path):

@@ -235,6 +235,16 @@ class GlslSources(unittest.TestCase):
         image = b'#version 450\nvoid main() {}\0#version 450\nvoid main (void) {}\0'
         self.assertEqual(pg.glsl_sources(image), 2)
 
+    def test_compressed_embedded_sources(self):   # DXLib LZSS-compressed GLSL in main (Crimzon Clover): tokens contain NUL bytes before void main()
+        self.assertEqual(pg.glsl_sources(b'#version 440 core\n#define\x08\x13X 1\n\x00\x01void main()\x00'), 1)
+        # UTF-8 text in a plain preamble must not trigger the compressed-stream fallback across NUL
+        self.assertEqual(pg.glsl_sources('#version 450 core\n// café\n\0void main() {}\0'.encode()), 0)
+        # A compressed header must not match an entry point beyond the window or after the next #version
+        self.assertEqual(pg.glsl_sources(b'#version 440\n\x08\x13\x00' + b'x' * pg.COMPRESSED_GLSL_WINDOW + b'void main()\x00'), 0)
+        self.assertEqual(pg.glsl_sources(b'#version 440\n\x08\x13\x00#version 440\nvoid main() {}\x00'), 1)
+        # An uncompressed shader with multiple #version tokens before NUL counts once
+        self.assertEqual(pg.glsl_sources(b'#version 450\n// #version 450\nvoid main() {}\0'), 1)
+
     def test_only_text_files_count_as_glsl_sources(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); (root / 'shaders').mkdir()
