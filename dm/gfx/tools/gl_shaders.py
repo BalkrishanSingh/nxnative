@@ -6,7 +6,7 @@
 #   · an NSO (a file that starts with NSO0, the game's main): every NUL-terminated string that starts with '#version' (its built-in post effects, movie and shadow shaders);
 #   · capture folders (the Mac host's DM_GL_CAPTURE): <key>.vert / <key>.frag, what the game really compiled, for sources it puts together at run time.
 #   · loose source files: *.vert / *.frag, and *.glsl, whose name says nothing of its stage (Mega Man Legacy Collection's shaders/nx/*.glsl, read and compiled as they are).
-#     libGDX's *.vs / *.fs are read where the directory has a complete source of each stage (Slay the Spire).
+#     libGDX's *.vs / *.fs and ES2/Cocos2d *.vsh / *.fsh are read where the directory has a complete source of each stage (Slay the Spire, Danmaku Unlimited 3).
 #   · GameMaker's Switch data files (game.win): the GLSL ES source pair stored in each SHDR record.
 #   · Pixelbite CRAB v1 archives (*.bar): uncompressed .vsh / .fsh / .vert / .frag / .glsl members indexed by a trailing CAOE directory.
 # Per shader:
@@ -65,7 +65,7 @@ def nso_strings(path):
     return [t for t in texts if GL_ENTRY.search(t)]
 
 
-PAIR_STAGES = {'.vs': 'vert', '.fs': 'frag'}
+PAIR_STAGES = {'.vs': 'vert', '.fs': 'frag', '.vsh': 'vert', '.fsh': 'frag'}
 GL_COMMENTS = re.compile(rb'/\*.*?\*/|//[^\r\n]*', re.DOTALL)
 GL_MAIN_DEF = re.compile(rb'\bvoid\s+main\s*\(\s*(?:void\s*)?\)\s*\{')
 
