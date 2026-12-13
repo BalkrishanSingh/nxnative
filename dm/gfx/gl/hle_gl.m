@@ -2259,6 +2259,9 @@ GL(glGetString, const char *, GLenum n) {
 }
 GL(glGetStringi, const char *, GLenum n, GLuint i) { return n == GL_EXTENSIONS && i < (GLuint)NEXTS ? g_exts[i] : NULL; }
 GL(glMaxShaderCompilerThreadsARB, void, GLuint n) { (void)n; }   // ARB_parallel_shader_compile: shaders are built offline
+static int client_state_attr(GLenum a) {
+    return a == GL_VERTEX_ARRAY ? 0 : a == GL_NORMAL_ARRAY ? 2 : a == GL_COLOR_ARRAY ? 3 : a == GL_TEXTURE_COORD_ARRAY ? 8 + F.client_unit : -1;
+}
 GL(glIsEnabled, uint32_t, GLenum cap) {
     uint8_t *c = cap_of(cap);
     if (c) return *c;
@@ -2266,6 +2269,8 @@ GL(glIsEnabled, uint32_t, GLenum cap) {
     if (cap == GL_COLOR_TABLE) return S.color_table != 0;
     if (cap == GL_TEXTURE_2D) return S.unit < 32 ? (F.tex2d >> S.unit & 1) : 0;
     if (cap == GL_ALPHA_TEST) return F.atest;
+    int ca = client_state_attr(cap);
+    if (ca >= 0 && ca < 16) return cur_vao()->a[ca].on;
     RED1("glIsEnabled(%#x) not implemented (false)", cap);
     return 0;
 }
@@ -2850,7 +2855,7 @@ GL(glTexCoordPointer, void, GLint size, GLenum type, GLsizei stride, const void 
 }
 GL(glClientActiveTexture, void, GLenum u) { if (u >= GL_TEXTURE0 && u < GL_TEXTURE0 + FF_UNITS) F.client_unit = (int)(u - GL_TEXTURE0); else gl_error(GL_INVALID_ENUM); }
 static void client_state(GLenum a, int on) {
-    int i = a == GL_VERTEX_ARRAY ? 0 : a == GL_NORMAL_ARRAY ? 2 : a == GL_COLOR_ARRAY ? 3 : a == GL_TEXTURE_COORD_ARRAY ? 8 + F.client_unit : -1;
+    int i = client_state_attr(a);
     if (i < 0 || i >= 16) { RED1("gl%sClientState(%#x) not implemented", on ? "Enable" : "Disable", a); return; }
     cur_vao()->a[i].on = (uint8_t)on;
 }
