@@ -1619,6 +1619,17 @@ class LayerShaders(Base):
         archive.write_bytes(zlib.compress(b'shader-v2'))
         self.assertNotEqual(nsp.layer_shader_content(dtz_root, 'vk'), initial_dtz)
 
+    def test_layer_shader_content_tracks_vsh_and_fsh(self):
+        root = self.tmp / 'gl_romfs'; root.mkdir()
+        (root / 'a.vsh').write_bytes(b'void main() { gl_Position = vec4(0.0); }\n')
+        (root / 'a.fsh').write_bytes(b'void main() { gl_FragColor = vec4(1.0); }\n')
+        initial = nsp.layer_shader_content(root, 'gl')
+        (root / 'a.fsh').write_bytes(b'void main() { gl_FragColor = vec4(0.5); }\n')
+        after_fsh = nsp.layer_shader_content(root, 'gl')
+        self.assertNotEqual(after_fsh, initial)
+        (root / 'a.vsh').write_bytes(b'void main() { gl_Position = vec4(1.0); }\n')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'gl'), after_fsh)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
