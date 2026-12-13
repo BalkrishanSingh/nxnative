@@ -278,6 +278,19 @@ class Sources(unittest.TestCase):
                 ('/sub/b.glsl', None),
             ])
 
+    def test_paired_vsh_fsh_sources(self):
+        vert = b'attribute vec4 a_pos;\nvoid main() { gl_Position = a_pos; }\n'
+        frag = b'precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0); }\n'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            both = root / 'both'; both.mkdir()
+            (both / 'a.vsh').write_bytes(vert)
+            (both / 'a.fsh').write_bytes(frag)
+            only_frag = root / 'only_frag'; only_frag.mkdir()
+            (only_frag / 'b.fsh').write_bytes(frag)
+            found = [(stage, where) for _, stage, where in gl_shaders.sources([root])]
+            self.assertEqual(found, [('frag', '/both/a.fsh'), ('vert', '/both/a.vsh')])
+
 
 @unittest.skipUnless(shutil.which('glslangValidator'), 'glslangValidator is not installed')
 class Translate(unittest.TestCase):
