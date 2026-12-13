@@ -2085,6 +2085,22 @@ static void test_fixed_function(int gpu) {
     h_glTranslatef(0.5f, 0, 0);
     assert(F.texture[0].m[0][12] == 0 && F.texture[1].m[0][12] == 0.5f);
     h_glMatrixMode(GL_MODELVIEW);
+    {
+        GLuint cvao; h_glGenVertexArrays(1, &cvao); h_glBindVertexArray(cvao);
+        assert(!h_glIsEnabled(GL_VERTEX_ARRAY) && !h_glIsEnabled(GL_NORMAL_ARRAY) && !h_glIsEnabled(GL_COLOR_ARRAY));
+        h_glEnableClientState(GL_VERTEX_ARRAY); h_glEnableClientState(GL_NORMAL_ARRAY); h_glEnableClientState(GL_COLOR_ARRAY);
+        assert(h_glIsEnabled(GL_VERTEX_ARRAY) && h_glIsEnabled(GL_NORMAL_ARRAY) && h_glIsEnabled(GL_COLOR_ARRAY));
+        h_glDisableClientState(GL_NORMAL_ARRAY); h_glDisableClientState(GL_COLOR_ARRAY);
+        assert(h_glIsEnabled(GL_VERTEX_ARRAY) && !h_glIsEnabled(GL_NORMAL_ARRAY) && !h_glIsEnabled(GL_COLOR_ARRAY));
+        h_glClientActiveTexture(GL_TEXTURE0); assert(!h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glEnableClientState(GL_TEXTURE_COORD_ARRAY); assert(h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glClientActiveTexture(GL_TEXTURE0 + 1); assert(!h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glEnableClientState(GL_TEXTURE_COORD_ARRAY); assert(h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glDisableClientState(GL_TEXTURE_COORD_ARRAY); assert(!h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glClientActiveTexture(GL_TEXTURE0); assert(h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glDisableClientState(GL_TEXTURE_COORD_ARRAY); assert(!h_glIsEnabled(GL_TEXTURE_COORD_ARRAY));
+        h_glBindVertexArray(0); h_glDeleteVertexArrays(1, &cvao);
+    }
 
     if (gpu) {
         GLuint tex[2], fb, vao;
@@ -2101,8 +2117,10 @@ static void test_fixed_function(int gpu) {
         h_glUseProgram(0); h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glBindBuffer(GL_ARRAY_BUFFER, 0);
         const GLfloat vertices[] = {-1, -1, 3, -1, -1, 3};
         const uint8_t red[9] = {255, 0, 0, 255, 0, 0, 255, 0, 0};
+        assert(!h_glIsEnabled(GL_VERTEX_ARRAY) && !h_glIsEnabled(GL_COLOR_ARRAY));
         h_glVertexPointer(2, GL_FLOAT, 0, vertices); h_glEnableClientState(GL_VERTEX_ARRAY);
         h_glColorPointer(3, GL_UNSIGNED_BYTE, 0, red); h_glEnableClientState(GL_COLOR_ARRAY);
+        assert(h_glIsEnabled(GL_VERTEX_ARRAY) && h_glIsEnabled(GL_COLOR_ARRAY));
         h_glDisable(GL_BLEND); h_glDisable(GL_DEPTH_TEST); h_glDisable(GL_STENCIL_TEST); h_glDisable(GL_CULL_FACE); h_glDisable(GL_SCISSOR_TEST);
         h_glColorMask(1, 1, 1, 1);
         h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);   // default mip filter, incomplete image: use vertex color
@@ -2459,6 +2477,7 @@ static int test_framebuffer_srgb(void) {
     GLuint vao; h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glBindBuffer(GL_ARRAY_BUFFER, 0);
     const GLfloat vertices[] = {-1, -1, 3, -1, -1, 3};
     h_glVertexPointer(2, GL_FLOAT, 0, vertices); h_glEnableClientState(GL_VERTEX_ARRAY); h_glDisableClientState(GL_COLOR_ARRAY);
+    assert(h_glIsEnabled(GL_VERTEX_ARRAY) && !h_glIsEnabled(GL_COLOR_ARRAY));
     const float color[4] = {0.25f, 0.5f, 0.75f, 0.5f};
     const float blend[4] = {0.375f, 0.375f, 0.375f, 0.5f};
     int checks = 0;
