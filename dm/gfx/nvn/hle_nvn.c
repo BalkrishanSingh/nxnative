@@ -6102,10 +6102,16 @@ int nvn_host_write_texture(const void *nvntex, const void *src, int w, int h, si
     }
     return (int)t->d.format;
 }
-// work the host finished on the CPU: the sync object counts as signalled at once (fence 0 is always complete)
+// work the host finished on the CPU: the sync object counts as signalled at once (fence 0 is always complete).
+// NintendoSDK_movie (SDK 6.5.0 subsdk1) imports its NvRm sync via nvnSyncInitializeFromNvRmSyncNVX directly into
+// the caller's NVNsync storage, which may be uninitialized or previously finalized (Caladrius Blaze passes
+// uninitialized storage to movie::Buffer::SetNvnSync without calling nvnSyncInitialize first). Release any prior
+// owned receipt if already initialized, then initialize and mark signalled.
 int nvn_host_signal_sync(void *nvnsync) {
     sync_t *o = nvnsync;
-    if (!o || o->magic != MAGIC('S', 'Y', 'N', 'C')) return -1;
-    o->fence = 0; o->fenced = 1; return 0;
+    if (!o) return -1;
+    if (o->magic == MAGIC('S', 'Y', 'N', 'C')) nvn_sync_release(o);
+    *o = (sync_t){.magic = MAGIC('S', 'Y', 'N', 'C'), .fenced = 1, .fence = 0};
+    return 0;
 }
 NVN(nvnTextureFlushTexels, void, const NVNtexture *t, const NVNtextureView *v, const NVNcopyRegion *r) { (void)t; (void)v; (void)r; }   // unified memory + dirty page tracking: nothing to flush
