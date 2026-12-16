@@ -376,5 +376,60 @@ class FromSoftwareCgsbReaders(unittest.TestCase):
         self.assertEqual(rows[0][2:], vs)
 
 
+class TestMmaShaders(unittest.TestCase):
+    @staticmethod
+    def build_mma(entries, table):
+        """Build a synthetic MMArchiver2.000 archive from (name, raw_bytes, flag) tuples."""
+        hdr = bytearray(0x20)
+        hdr[:16] = ss.MMA_MAGIC
+        struct.pack_into('<I', hdr, 16, len(entries))
+        dir_buf = bytearray()
+        payload = bytearray()
+        running = 0
+        for name, raw, flag in entries:
+            aligned = (len(raw) + 0x1f) & ~0x1f
+            rel_off = len(payload)
+            ent = bytearray(0x110)
+            nb = name.encode('ascii')
+            ent[:len(nb)] = nb
+            struct.pack_into('<IIII', ent, 0x100, len(raw), aligned, flag, rel_off)
+            dir_buf += ent
+            chunk = bytearray(raw) + bytes(aligned - len(raw))
+            if flag == 0 and aligned > 0:
+                kb = ((len(raw) >> 8) + 5) & 0xff or 5
+                for j in range(aligned):
+                    chunk[j] ^= kb | table[(running + j) & 0xff]
+                running += aligned
+            payload += chunk
+        return bytes(hdr + dir_buf + payload)
+
+    def test_scramble_table_lookup(self):
+        table = (b'PREFIX ' + ss.MMA_TABLE_MARKER + b' ' + bytes(range(32, 127)) * 3)[:256]
+        img = b'\x11\x00' + table + b'\x00\x22'
+        self.assertEqual(ss.mma_scramble_table(img), table)
+        self.assertIsNone(ss.mma_scramble_table(b'no marker here'))
+        self.assertIsNone(ss.mma_scramble_table(b'\x00' + ss.MMA_TABLE_MARKER + b'short'))
+
+    def test_mma_has_bnsh_and_extraction(self):
+        table = (b'HDR ' + ss.MMA_TABLE_MARKER + b' ' + bytes(range(32, 127)) * 3)[:256]
+        bnsh_blob = fz.bnsh()
+        # Preceding scrambled non-shader entry advances the running offset; both scrambled (flag=0) and raw (flag=1) BNSH decode cleanly.
+        mma = self.build_mma([
+            ('PADDING.DAT', b'ABCD' * 13, 0),
+            ('SCRAMBLED.BNSH', bnsh_blob, 0),
+            ('PLAIN.BNSH', bnsh_blob, 1),
+        ], table)
+        self.assertTrue(ss.mma_has_bnsh(io.BytesIO(mma)))
+        rows = ss.mma_shaders(mma, table, '/shader_resource.mma')
+        self.assertEqual(len(rows), 4)
+        self.assertEqual({r[1] for r in rows}, {'vs', 'ps'})
+        self.assertTrue(any('#SCRAMBLED.BNSH#' in r[0] for r in rows))
+        self.assertTrue(any('#PLAIN.BNSH#' in r[0] for r in rows))
+
+        no_sh = self.build_mma([('ONLY.DAT', b'1234', 0)], table)
+        self.assertFalse(ss.mma_has_bnsh(io.BytesIO(no_sh)))
+        self.assertEqual(ss.mma_shaders(no_sh, table, '/other.mma'), [])
+
+
 if __name__ == '__main__':
     unittest.main()
