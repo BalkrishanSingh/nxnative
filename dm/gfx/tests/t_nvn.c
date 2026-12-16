@@ -2565,6 +2565,23 @@ int main(void) {
         g_slow = -1;
     }
 
+    // 10. nvn_host_signal_sync: initializes uninitialized or finalized NVNsync (SDK 6 movie::Buffer::SetNvnSync) and signals it
+    {
+        EXPECT("nvn_host_signal_sync rejects NULL", -1, nvn_host_signal_sync(NULL));
+        NVNsync uninit; memset(&uninit, 0xA5, sizeof uninit);
+        EXPECT("nvn_host_signal_sync accepts uninitialized non-zero sync", 0, nvn_host_signal_sync(&uninit));
+        EXPECT("signalled uninitialized sync waits as ALREADY_SIGNALED", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&uninit, 0));
+        P(nvnSyncFinalize)(&uninit);
+        EXPECT("nvn_host_signal_sync accepts finalized sync", 0, nvn_host_signal_sync(&uninit));
+        EXPECT("signalled finalized sync waits as ALREADY_SIGNALED", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&uninit, 0));
+        P(nvnSyncFinalize)(&uninit);
+        NVNsync fenced; P(nvnSyncInitialize)(&fenced, &dev);
+        P(nvnQueueFenceSync)(&q, &fenced, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        EXPECT("nvn_host_signal_sync releases prior fenced sync and signals", 0, nvn_host_signal_sync(&fenced));
+        EXPECT("re-signalled fenced sync waits as ALREADY_SIGNALED", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&fenced, 0));
+        P(nvnSyncFinalize)(&fenced);
+    }
+
     printf("== %d checks, %d failed ==\n", g_n, g_fail);
     return g_fail != 0;
 }
