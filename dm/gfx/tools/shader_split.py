@@ -80,6 +80,7 @@
 #   · PARC (Yakuza Kiwami): GLSLC outputs in SLLZ-compressed effects and stages, see parc.py
 #   · BPAK (Jade, Beyond Good & Evil - 20th Anniversary Edition): LZ4-compressed .sbc records with separate NVN stages; see bpak_shaders
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
+#   · MMArchiver2.000 (MOSS, Caladrius Blaze): indexed .mma archives holding XOR-scrambled BNSH members using a 256-byte table in main, see mma_shaders
 #   · Kha / Kinc (CrossCode): Haxe Unserializer Bytes strings (s<len>:<haxe-base64>) in main, each decoding to {u32 control_len, control, u32 code_len, code, reflection}, see kha_shaders
 #   · CPCK (CryEngine, Crysis 2 / 3 Remastered): shader cache files (.fxcb) inside backslash-named .pak zip archives, v10 tail directory, Okumura space-filled LZSS, bare GLSLC code + control records, see local_zip_member and cpck_shaders
 #   · YCD v8 (Yacht Club Games, Mina the Hollower): separate NVN stages in .pak.yc archives, see ycd_shaders
@@ -990,6 +991,81 @@ def bl_shader_archive(data, image, label):
             red(f'{label}#{member.filename}: expected BL ARC version 0x100')
         return glslc_shaders(raw, f'{label}#{member.filename}')
     return []
+
+MMA_MAGIC = b'MMArchiver2.000\0'
+MMA_TABLE_MARKER = b'MMArch Scramble System'
+MMA_HDR_SIZE = 0x20
+MMA_ENT_SIZE = 0x110
+MMA_MAX_COUNT = 0x400
+
+
+def _mma_count(hdr):
+    """Return the validated MMArchiver2.000 entry count from a header slice, or 0 if invalid."""
+    if len(hdr) < MMA_HDR_SIZE or hdr[:16] != MMA_MAGIC:
+        return 0
+    count = struct.unpack_from('<I', hdr, 16)[0]
+    return count if 0 < count <= MMA_MAX_COUNT else 0
+
+
+def mma_scramble_table(image):
+    """Locate the 256-byte MMArchiver2.000 scramble string in main's rodata."""
+    pos = image.find(MMA_TABLE_MARKER)
+    if pos < 0:
+        return None
+    start = image.rfind(b'\0', 0, pos) + 1
+    if pos - start >= 256 or start + 256 > len(image):
+        return None
+    return bytes(image[start:start + 256])
+
+
+def mma_has_bnsh(fp):
+    """Quick header+directory check: True when an MMArchiver2.000 file contains any .bnsh member."""
+    count = _mma_count(fp.read(MMA_HDR_SIZE))
+    if not count:
+        return False
+    tbl = fp.read(count * MMA_ENT_SIZE)
+    if len(tbl) < count * MMA_ENT_SIZE:
+        return False
+    for i in range(count):
+        name = tbl[i * MMA_ENT_SIZE:i * MMA_ENT_SIZE + 0x100].split(b'\0', 1)[0]
+        if name.lower().endswith(b'.bnsh'):
+            return True
+    return False
+
+
+def mma_shaders(data, table, label):
+    """Extract BNSH shaders from an MMArchiver2.000 (.mma) archive.
+    Entries with flag == 0 and aligned_size > 0 are XOR-scrambled in-place using
+    key_byte = ((raw_size >> 8) + 5) & 0xff (or 5 if 0) OR'd with a 256-byte table
+    indexed by (running_aligned_offset + j) & 0xff."""
+    count = _mma_count(data)
+    if not count:
+        return []
+    data_base = MMA_HDR_SIZE + count * MMA_ENT_SIZE
+    if data_base > len(data):
+        return []
+    out, running = [], 0
+    for i in range(count):
+        ent = MMA_HDR_SIZE + i * MMA_ENT_SIZE
+        name = data[ent:ent + 0x100].split(b'\0', 1)[0].decode('ascii', 'replace')
+        raw_sz, aligned_sz, flag, rel_off = struct.unpack_from('<IIII', data, ent + 0x100)
+        if name.lower().endswith('.bnsh') and raw_sz > 0:
+            off = data_base + rel_off
+            span = max(raw_sz, aligned_sz) if flag == 0 else raw_sz
+            if off + span > len(data):
+                red(f'{label}#{name}: MMArchiver2.000 member outside archive data')
+            if flag == 0 and aligned_sz > 0:
+                if not table or len(table) < 256:
+                    red(f'{label}#{name}: MMArchiver2.000 scramble table not found in main')
+                key_byte = ((raw_sz >> 8) + 5) & 0xff or 5
+                raw = bytes(b ^ (key_byte | table[(running + j) & 0xff]) for j, b in enumerate(data[off:off + raw_sz]))
+            else:
+                raw = data[off:off + raw_sz]
+            scan_blob(raw, f'{label}#{name}', out)
+        if flag == 0 and aligned_sz > 0:
+            running += aligned_sz
+    return out
+
 
 SNOWDROP_RECORD = rb'(?:[\xc5\xc6]\x00\xcd\xab|\xef\x02\xbc\xda)'
 SNOWDROP_NVN2 = b'\xef\x02\xbc\xda'
@@ -8358,7 +8434,8 @@ def main():
     files, results, common = [], [], None
     for i, (romfs, mainnso) in enumerate(zip(romfs_v, main_v)):
         tag = os.path.basename(os.path.dirname(os.path.abspath(romfs))) if i else ''
-        files += source_files(romfs, tag)
+        ver_files = source_files(romfs, tag)
+        files += ver_files
         img = nso_image(mainnso)
         if not i:
             import unityfs
@@ -8381,6 +8458,14 @@ def main():
         if os.path.isfile(bl_archive):
             with open(bl_archive, 'rb') as f:
                 found += bl_shader_archive(f.read(), img, '/' + (tag + '/' if tag else '') + bl_path)
+        if MMA_MAGIC in img:
+            mma_tbl = mma_scramble_table(img)
+            for path, rel in ver_files:
+                if path.lower().endswith('.mma'):
+                    with open(path, 'rb') as f:
+                        if mma_has_bnsh(f):
+                            f.seek(0)
+                            found += mma_shaders(f.read(), mma_tbl, '/' + rel)
         found += tfxo_streams(img, 'main' + ('@' + tag if tag else ''))   # YEBIS's effect file, a zlib stream in main (Pokémon Sword)
         found += retro_main_forms(img, 'main' + ('@' + tag if tag else ''))   # Retro's startup material archive, LZSS in main (Donkey Kong Country: Tropical Freeze)
         if b'spel2:/Data/ShadersNX/' in img:
