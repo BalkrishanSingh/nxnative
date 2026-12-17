@@ -4305,8 +4305,8 @@ def kit_jobs(files, parts=64):
         if cur: jobs.append((p, r, (KIT, tuple(cur))))
     return jobs, paths
 
-# MGS4's VPAK and Remedy's RFX v9 store the same unaligned NVN code/control pairs as Phyre effects.
-ADJACENT_NVN_HEADERS = (b'VPAK\x03\x00\x01\x00', b'RFX \x09\x00\x00\x00')
+# MGS4's VPAK, Remedy's RFX v9, and Nintendo SDK NVN Tutorial asset binaries (.out: 0xcccccccc + 1.0f) store the same unaligned NVN code/control pairs as Phyre effects.
+ADJACENT_NVN_HEADERS = (b'VPAK\x03\x00\x01\x00', b'RFX \x09\x00\x00\x00', b'\xcc\xcc\xcc\xcc\x00\x00\x80\x3f')
 ADJACENT_NVN_MAGICS = {h[:4] for h in ADJACENT_NVN_HEADERS}
 
 def length_prefixed_code(d):
