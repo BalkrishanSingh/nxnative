@@ -3600,6 +3600,57 @@ static void test_core_gl_completeness(void) {
     puts("GL multi-bind, object queries, 10_10_10_2 vertex formats, RGB16F/32F, UBO queries and invalidation: OK");
 }
 
+static struct { int calls; double period; uint64_t ret; } g_test_screen_wait;
+static int test_link_inactive(void) { return 0; }
+static uint64_t test_screen_wait_stub(double period) {
+    g_test_screen_wait.calls++;
+    g_test_screen_wait.period = period;
+    return g_test_screen_wait.ret;
+}
+static void test_egl_swap_screen_wait(void) {
+    int (*saved_link)(void) = g_gl_link_active;
+    uint64_t (*saved_wait)(double) = g_gl_screen_wait;
+    int saved_interval = S.swap_interval;
+    uint64_t saved_next = g_next_swap;
+    const uint64_t period = 1000000000ull / 60;
+
+    g_gl_link_active = test_link_inactive;
+    g_gl_screen_wait = test_screen_wait_stub;
+    g_test_screen_wait.calls = 0;
+    g_test_screen_wait.period = 0;
+
+    // With DM_PRESENT_LINK=0 (link inactive) and swap_interval=1, eglSwapBuffers must call mtl_present_screen_wait
+    // and re-anchor g_next_swap to now + period (not old_next + period) when the screen wait blocked.
+    S.swap_interval = 1;
+    g_test_screen_wait.ret = 5000000ull;
+    uint64_t t0 = now_ns(), old_next = t0 - period / 2;
+    g_next_swap = old_next;
+    assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
+    assert(g_test_screen_wait.calls == 1);
+    assert(g_test_screen_wait.period > 0.016 && g_test_screen_wait.period < 0.017);
+    assert(g_next_swap >= t0 + period);
+
+    // When screen wait returns 0 (did not block), preserve old_next + period pacing cadence.
+    g_test_screen_wait.ret = 0;
+    t0 = now_ns();
+    old_next = t0 - period / 2;
+    g_next_swap = old_next;
+    assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
+    assert(g_test_screen_wait.calls == 2);
+    assert(g_next_swap == old_next + period);
+
+    // swap_interval=0 (unpaced) must skip the screen wait.
+    S.swap_interval = 0;
+    g_next_swap = 0;
+    assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
+    assert(g_test_screen_wait.calls == 2);
+
+    g_gl_link_active = saved_link;
+    g_gl_screen_wait = saved_wait;
+    S.swap_interval = saved_interval;
+    g_next_swap = saved_next;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
@@ -3747,6 +3798,7 @@ int main(int argc, char **argv) {
     test_egl_query_surface();
     test_egl_configs_dsa_pbo_and_state();
     test_egl_client_api();
+    test_egl_swap_screen_wait();
     test_shared_buffer_lifetime();
     test_shared_texture_sampler_renderbuffer_lifetime();
     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }
