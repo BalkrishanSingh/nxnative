@@ -130,4 +130,19 @@ class Vbf(unittest.TestCase):
         self.assertEqual([x[1] for x in split.raw_shaders(bytes(bad), 'main')], ['ps'])
         self.assertEqual(split.raw_shaders(vs[0x10:] + bytes(4), 'short'), [])   # an aligned control section whose code area would start before main: none taken, a red line
 
+    def test_nvn_tutorial_out_adjacent_header(self):
+        """Nintendo SDK NVN Tutorial .out asset binaries (0xcccccccc + 1.0f) are dispatched to phyre_shaders."""
+        vs, ps = program('vs'), program('ps')
+        blob = b'\xcc\xcc\xcc\xcc\x00\x00\x80\x3f' + bytes(0x60) + vs + bytes(0x10) + ps
+        out = []
+        split.scan_blob(blob, '/shader/test.out', out)
+        self.assertEqual([x[1] for x in out], ['vs', 'ps'])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'test.out'
+            path.write_bytes(blob)
+            rel, keys, _, _ = split.scan_file((str(path), 'shader/test.out'))
+            self.assertEqual(rel, 'shader/test.out')
+            self.assertEqual({v[1] for v in keys.values()}, {'vs', 'ps'})
+            self.assertEqual(set(keys), {split.skey(*x[2:]) for x in out})
+
 if __name__ == '__main__': unittest.main()
