@@ -15,6 +15,7 @@ int main(void) { @autoreleasepool {
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
     struct { MTLTextureType type; MTLPixelFormat pf; unsigned w, h, depth, layers, levels, bpp, pieces; const char *label; } cases[] = {   // pieces: copies into level 0 of layer 0
         {MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 4096, 4096, 1, 1, 1, 4, 16, "RGBA8 4096x4096 (64 MB)"},
+        {MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 4096, 4160, 1, 1, 1, 4, 17, "RGBA8 4096x4160 (65 MB, exceeds 64 MB)"},
         {MTLTextureType2D, MTLPixelFormatRGBA16Float, 2048, 1500, 1, 1, 2, 8, 6, "RGBA16F 2048x1500, two levels: the last piece is short"},
         {MTLTextureType2DArray, MTLPixelFormatR32Float, 1024, 1024, 1, 3, 3, 4, 1, "R32F 1024x1024, three layers, three levels"},
         {MTLTextureType3D, MTLPixelFormatRGBA8Unorm, 512, 512, 8, 1, 1, 4, 2, "RGBA8 3D 512x512x8: four depth slices per copy"},
