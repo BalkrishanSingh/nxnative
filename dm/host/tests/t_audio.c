@@ -34,10 +34,23 @@ void *objmap_get(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) 
 void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i].k) { om[i].k = k; om[i].v = v; return; } }
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
 static _Atomic int g_sig, g_binds;
+static _Atomic uint64_t g_next_binding = 1, g_live_binding, g_last_sig_binding;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
 int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; atomic_fetch_add_explicit(&g_binds, 1, memory_order_seq_cst); }   // the real implementation needs a guest thread + SDK kernel event; the unit test only counts triggers
-void hle_destroy_system_event(void *g) { (void)g; }
+uint64_t hle_system_event_binding(void *g) { return g ? atomic_load_explicit(&g_live_binding, memory_order_seq_cst) : 0; }
+int hle_signal_system_event_binding(uint64_t binding) {
+    atomic_store_explicit(&g_last_sig_binding, binding, memory_order_seq_cst);
+    if (!binding || binding != atomic_load_explicit(&g_live_binding, memory_order_seq_cst)) return 0;
+    atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst);
+    return 1;
+}
+void hle_bind_system_event(void *g, int autoclear) {   // the real implementation needs a guest thread + SDK kernel event; the unit test tracks binding lifetimes
+    (void)g; (void)autoclear;
+    uint64_t id = atomic_fetch_add_explicit(&g_next_binding, 1, memory_order_seq_cst);
+    atomic_store_explicit(&g_live_binding, id, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&g_binds, 1, memory_order_seq_cst);
+}
+void hle_destroy_system_event(void *g) { (void)g; atomic_store_explicit(&g_live_binding, 0, memory_order_seq_cst); }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // call sites in the log: no guest modules in the unit test
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }   // hle_svc.c: no guest address space in the unit test, so the big-stack take-overs (Start / Stop / CloseAudioOut, hle_bigstack.c) run on the calling host stack
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c: the helper threads keep the default class in the unit test
@@ -445,9 +458,44 @@ static int test_live_mute(void) {
     puts("live mute: DM_AUDIO_MUTE latch, live mute/unmute zeroing, buffer releases and DM_AUDIO_DUMP verified");
     return 0;
 }
+// A game that passes a stack-local SystemEvent to OpenAudioOut and destroys it after init (polling instead)
+// must not trigger spurious signals on a later SystemEvent reusing the same storage.
+static int test_destroyed_event_binding(void) {
+    uint32_t out[16] = {0}; uint8_t prm[16], ev[64] = {0};
+    int16_t pcm[2] = {10, -10}, played[4] = {0};
+    aout_buf b[2] = {0};
+    set_buf(&b[0], pcm, sizeof pcm, sizeof pcm);
+    set_buf(&b[1], pcm, sizeof pcm, sizeof pcm);
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm) != RES_OK) { puts("FAIL destroyed binding: open failed"); return 1; }
+    uint64_t b1 = ao(out)->event_binding;
+    if (!b1) { puts("FAIL destroyed binding: missing initial binding"); h_au_Close(out); return 1; }
+    // Guest destroys the original SystemEvent and later binds a new one at the same address.
+    hle_destroy_system_event(ev);
+    hle_bind_system_event(ev, 0);
+    uint64_t b2 = hle_system_event_binding(ev);
+    if (!b2 || b2 == b1) { puts("FAIL destroyed binding: replacement binding did not advance"); h_au_Close(out); return 1; }
+    int sig0 = atomic_load(&g_sig);
+    atomic_store(&g_last_sig_binding, 0);
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    if (!h_au_Append(out, &b[0]) || !h_au_Append(out, &b[1])) { h_au_Close(out); return 1; }
+    pull(ao(out), (uint8_t *)played, sizeof played);
+    uint64_t t0 = now_ns();
+    while (atomic_load(&g_last_sig_binding) != b1 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    if (atomic_load(&g_last_sig_binding) != b1 || atomic_load(&g_sig) != sig0) {
+        puts("FAIL destroyed binding: notify thread signalled replacement binding"); h_au_Close(out); return 1;
+    }
+    // Reclaiming one buffer when another remains triggers the synchronous re-signal path with b1 too.
+    if (h_au_Released(out) != &b[0] || h_au_Released(out) != &b[1] || atomic_load(&g_sig) != sig0) {
+        puts("FAIL destroyed binding: synchronous re-signal hit replacement binding"); h_au_Close(out); return 1;
+    }
+    h_au_Close(out);
+    puts("destroyed AudioOut event binding: stale lifetime skipped without signalling replacement");
+    return 0;
+}
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released() || test_live_mute() || test_destroyed_event_binding()) return 1;
     uint32_t out[16]; char ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;
