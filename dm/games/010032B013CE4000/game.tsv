@@ -1,0 +1,34 @@
+# Razion EX 1.0.3 (v196608) on SDK 10.8.2. See README.md and dm/games/README.md.
+
+# ---- Identity ----
+title_id	010032B013CE4000
+program_id	010032B013CE4000
+
+# ---- App ----
+name	Razion EX
+ipa	RazionEx.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=96cd3b41506ed18c0299257f8e019886	sdk=0617f669301f922a811886048dd7b41a
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 (GLSLC) is not loaded: main takes nothing from it that the host does not supply.
+modules	main sdk
+romfs_marker	compiled/art/png/rz_ex_bg_3d_l1.png
+zip_store	.ofz:.ogg:.png:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool - 64 MB - 353 MB of bss (counted as used memory): a 3072 MB heap region.
+mem_reserve	0xf0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/compiled/=compiled
+shader_note	Razion EX shaders
