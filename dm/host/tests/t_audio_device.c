@@ -217,6 +217,8 @@ void objmap_put(const void *key, void *value) { assert(!object.key); object.key 
 void *objmap_del(const void *key) { assert(key == object.key); void *value = object.value; object.key = NULL; object.value = NULL; return value; }
 void hle_signal_system_event(void *g) { (void)g; }
 int hle_signal_bound_system_event(void *g) { (void)g; return 1; }
+uint64_t hle_system_event_binding(void *g) { return g ? 1 : 0; }
+int hle_signal_system_event_binding(uint64_t binding) { return binding != 0; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
