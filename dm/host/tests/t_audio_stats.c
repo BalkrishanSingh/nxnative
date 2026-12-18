@@ -49,6 +49,8 @@ void *objmap_del(const void *k) { void *v = objmap_get(k); key = value = NULL; r
 static _Atomic int signals;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&signals, 1); dispatch_semaphore_signal(released_event); }
 int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
+uint64_t hle_system_event_binding(void *g) { return g ? 1 : 0; }
+int hle_signal_system_event_binding(uint64_t binding) { if (!binding) return 0; hle_signal_system_event(NULL); return 1; }
 void hle_bind_system_event(void *g, int c) { (void)g; (void)c; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -65,7 +67,7 @@ static int render(void *out, int count, int with_pcm) {
         AudioBufferList bl = {.mNumberBuffers = 1, .mBuffers = {{2, frames * 4, played}}};
         in_callback = 1; au_render(a, NULL, NULL, 0, frames, &bl); in_callback = 0;
         if (with_pcm) {
-            int woke = !a->event || wait_for(released_event);
+            int woke = !a->event_binding || wait_for(released_event);
             int same = !memcmp(input, played, (size_t)frames * 4);
             aout_buf *returned = woke && same ? h_au_Released(out) : NULL;
             if (!woke || !same || returned != &b) {
