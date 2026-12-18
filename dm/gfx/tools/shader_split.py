@@ -1422,6 +1422,23 @@ def ktgl_zl(d):
     z = gust_gz(memoryview(d)[4:])
     return z if z is not None and len(z) == struct.unpack_from('<I', d, 0)[0] else None
 
+def sized_zlib(d, max_depth=4):
+    """Twelve-byte sized zlib wrapper ({u32 inflated, u32 stored, u32 align4(12 + stored)} before one complete zlib stream, optionally nested and optionally followed by a trailer):
+    Razion EX wraps its compiled/shaders/normal.shbin GLSLC output in two layers of this container. → the inflated data, or None when d is not in that form"""
+    import zlib
+    cur, depth = d, 0
+    while depth < max_depth and len(cur) >= 20 and _zlib_header(cur, 12):
+        usz, csz, bsz = struct.unpack_from('<3I', cur, 0)
+        if not usz or usz > (256 << 20) or csz < 6 or bsz != ((12 + csz + 3) & ~3) or bsz > len(cur):
+            break
+        z = zlib.decompressobj()
+        try: out = z.decompress(memoryview(cur)[12:12 + csz], usz + 1)
+        except zlib.error: break
+        if not z.eof or z.unused_data or z.unconsumed_tail or len(out) != usz:
+            break
+        cur, depth = out, depth + 1
+    return cur if depth else None
+
 def kt_shaders(d, label, out):
     """Three Houses' KTGL keeps its shaders in SPKG packages (patch*/nx/shader/*.spkg, and 132 entries of DATA1.bin), each holding G2S containers ('_S2G3000', as in Age of Calamity) of GLSLC outputs,
     and in '_SPK4100' packages without G2S (DATA1.bin entry 549, the post effects: 27 outputs); map and model archives in DATA1.bin carry packages of their own. So every inflated file or entry is
@@ -7540,6 +7557,7 @@ def scan_file_in(args):
         d = ungzip(d, '/' + rel); head = d[:16]   # later format probes inspect decoded bytes, not the gzip timestamp
     if head[4:5] == b'\x78' and path.endswith('.gz') and (z := gust_gz(d)) is not None: d = z; head = d[:16]   # Gust's chunked zlib (gust_gz)
     if head[8:9] == b'\x78' and path.upper().endswith('.ZL_') and (z := ktgl_zl(d)) is not None: d = z; head = d[:16]   # Team Ninja's sized chunked zlib (ktgl_zl)
+    if len(head) >= 14 and _zlib_header(head, 12) and (z := sized_zlib(d)) is not None: d = z; head = d[:16]   # 12-byte sized zlib wrapper, optionally nested (sized_zlib)
     if is_shadercache_nx(d):   # BioShock Remastered / BioShock 2 Remastered RomFS shader cache: zlib blocks joined, then NVN records (shadercache_nx)
         found = shadercache_nx(d, '/' + rel, need=False)
         if found: return rel, uniq_keys(found), var_pairs(found), trees
