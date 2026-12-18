@@ -11,8 +11,16 @@ void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i]
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
 static _Atomic int release_signals;
 static int bound_signals;
+static pthread_t main_thread;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&release_signals, 1); }
 int hle_signal_bound_system_event(void *g) { (void)g; bound_signals++; return 1; }
+uint64_t hle_system_event_binding(void *g) { return g ? 1 : 0; }
+int hle_signal_system_event_binding(uint64_t binding) {
+    if (!binding) return 0;
+    if (pthread_equal(pthread_self(), main_thread)) bound_signals++;
+    else atomic_fetch_add(&release_signals, 1);
+    return 1;
+}
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -21,6 +29,7 @@ void dm_host_helper_qos(qos_class_t q) { (void)q; }
 
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); puts(""); return 1; } while (0)
 int main(void) {
+    main_thread = pthread_self();
     enum { CAP = 4800, FRAMES = 960 };   // capacity 100 ms, writes of 20 ms
     static char stream[0x350], ev[64];
     char name[0x100];
@@ -47,7 +56,7 @@ int main(void) {
     if (h_os_OpenNoFlags(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES) || h_os_State(nf) != OS_STOPPED || h_os_Free(nf) != CAP) FAIL("open without flags");   // NOLINT(clang-analyzer-core.StackAddressEscape): the host keeps the stream only while it is open, and it is closed below before this returns
     h_os_Close(nf);
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
-    if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
+    if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event_binding) FAIL("polling open without flags");
     h_os_Close(nf);
     // Starting a stream with free room fires its event synchronously (eFootball Kick-Off! waits on its three 6-channel streams before writing).
     if (h_os_Open(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0) || h_os_Start(nf)) FAIL("open and start an empty stream");

@@ -24,7 +24,7 @@ enum { AU_GUEST_AUDIO_OUT, AU_OUTPUT_STREAM, AU_PCM_OUT, AU_DEVICE_SINK };
 typedef struct { uint64_t calls, count, qsum, underruns, zero_bytes; uint32_t fmin, fmax; } audio_stats;
 typedef struct {
     pthread_mutex_t m;
-    void *event;                       // Guest SystemEvent: signaled whenever a buffer is released
+    uint64_t event_binding;            // Guest SystemEvent binding lifetime: signaled whenever a buffer is released (0 when polling)
     int ch;                            // channels the guest writes (the AudioOut's channel count)
     int rate;                          // sample rate in Hz (48000 for AudioOut; OutputStream also accepts other standard rates)
     int allow_early_release;           // Guest AudioOut can reuse a descriptor as soon as its PCM is copied
@@ -117,8 +117,8 @@ static void *event_notify(void *p) {
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     for (;;) {
         dispatch_semaphore_wait(a->notify_sem, DISPATCH_TIME_FOREVER);
-        if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event)
-            hle_signal_system_event(a->event);
+        if (atomic_exchange_explicit(&a->notify_pending, 0, memory_order_acq_rel) && a->event_binding)
+            hle_signal_system_event_binding(a->event_binding);
         // Acquire a producer that saw the old armed=1, so the pending recheck
         // cannot miss its release. Otherwise the producer or our re-arm posts.
         // A release-only store permits pending=1/armed=0 with both sides asleep.
@@ -194,7 +194,7 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
         for (uint64_t i = 0; i < ns; i++) { float x = s16[i] * v; s16[i] = (int16_t)(x > 32767.f ? 32767.f : x < -32768.f ? -32768.f : x); }
     }
     if (released) {
-        if (a->event) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
+        if (a->event_binding) notify_release(a);   // the notify thread only signals the guest's event: outputs without one (the host's renderer output, games that poll) need no wake-up
         if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem);
     }
 }
@@ -769,7 +769,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     aout *a = calloc(1, sizeof *a);
     if (!a) return RES_FAIL;
     (void)dm_audio_muted();   // latch DM_AUDIO_MUTE off the real-time callback thread before starting any AudioUnit
-    pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->rate = rate ? rate : RATE; a->dev_ch = ch;
+    pthread_mutex_init(&a->m, NULL); a->ch = ch; a->rate = rate ? rate : RATE; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;
     a->allow_early_release = source == AU_GUEST_AUDIO_OUT;
     atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
@@ -791,7 +791,10 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
             pthread_mutex_destroy(&a->m); free(a);
             return RES_FAIL;
         }
-        hle_bind_system_event(ev, 1);   // Buffer release event: bind a kernel event on the guest thread (auto-clear), afterwards signaled by the audio thread
+        // Buffer release event: bind a kernel event on the guest thread (auto-clear) and record its binding lifetime
+        // so the notify thread ignores it silently if the game destroys a stack-local SystemEvent and polls instead (e.g. GameMaker).
+        hle_bind_system_event(ev, 1);
+        a->event_binding = hle_system_event_binding(ev);
     }
     a->id = atomic_fetch_add(&nopen, 1);
     char sb[64], rb[24] = ""; int use_au = real_audio();
@@ -860,7 +863,7 @@ static bool au_release_pending(aout *a) {
     atomic_store_explicit(&a->q_played, qh, memory_order_release);
     atomic_store_explicit(&a->rel_tail, rw, memory_order_release);
     pthread_mutex_unlock(&a->m);
-    if (released) { if (a->event) notify_release(a); if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem); }
+    if (released) { if (a->event_binding) notify_release(a); if (a->rel_sem) dispatch_semaphore_signal(a->rel_sem); }
     return flushed;
 }
 static void au_stop_at(void *g, void *lr) {   // lr NULL: the stop inside Close, not logged separately
@@ -1011,7 +1014,7 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
     aout_buf *b = au_pop_released(a, &more);
     // Re-signal synchronously when released buffers remain so auto-clear loops reclaiming one buffer per WaitSystemEvent
     // (e.g. UE4 Switch AudioOut) recover after a stall, and immediate TryWaitSystemEvent sees the signal before return.
-    if (more && a->event) hle_signal_bound_system_event(a->event);
+    if (more && a->event_binding) hle_signal_system_event_binding(a->event_binding);
     return b;
 }
 
@@ -1384,12 +1387,12 @@ HLE_FORCE("_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15Aud
 // (eFootball Kick-Off! starts three empty 6-channel streams and waits on their events before its first write).
 static void os_signal_if_room(ostream *o) {
     aout *a = ao(o->key);
-    if (!a->event) return;
+    if (!a->event_binding) return;
     pthread_mutex_lock(&o->m);
     os_reclaim(o);
     int room = o->nblk < QMAX - 1 && o->queued < o->cap;
     pthread_mutex_unlock(&o->m);
-    if (room) hle_signal_bound_system_event(a->event);
+    if (room) hle_signal_system_event_binding(a->event_binding);
 }
 static Result os_start_one(void *g, void *lr) {
     ostream *o = os_of(g);
