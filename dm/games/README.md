@@ -172,6 +172,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Cities: Skylines - Nintendo Switch Edition](0100D8800B87C000/README.md) | `0100D8800B87C000` | 1.0.3.37670 (Mac opening verified) | 4.5.0 | Unity 2017.4.2f2 IL2CPP, FMOD | NVN | — |
 | [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 2.0.1 | 20.5.3 | NintendoWare Bezel Engine 1.44.0 | NVN | — |
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN | [60 fps target](010070201D1BA000/README.md#frame-rate) |
+| [コットンリブート ハイテンション！](010050001F7E4000/README.md) | `010050001F7E4000` | 1.0.6 (Mac boot verified) | 19.3.9 | Custom 2D engine, GLSLC, NintendoSDK_movie | NVN | — |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN | — |
 | [Crash Team Racing Nitro-Fueled](0100F9F00C696000/README.md) | `0100F9F00C696000` | 1.0.15 (Mac tested) | 8.2.0 | Beenox's Alchemy engine, Havok, FMOD, Bink | NVN | [60 fps target](0100F9F00C696000/README.md#frame-rate) |
 | [Cricket 24](010026501B4C6000/README.md) | `010026501B4C6000` | 1.2.0 (Mac tested) | 16.2.3 | Big Ant Studios' engine, Wwise | NVN | [60 fps target](010026501B4C6000/README.md#frame-rate) |
