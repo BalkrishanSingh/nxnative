@@ -1,0 +1,5 @@
+# GLSL shaders Mecha Ritz: Steel Rondo compiles at run time (DM_GL_CAPTURE during startup, before the first frame):
+# Both GLSL 1.50 stages (1 vertex with tate rotation uniform, 1 fragment) compile before the first frame without user input.
+# <key>.vert / <key>.frag, key = sha256(GLSL)[:16].
+888a87f44c3c72e6.vert
+f079b77250a3df62.frag
