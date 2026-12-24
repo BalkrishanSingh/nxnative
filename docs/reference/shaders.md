@@ -942,6 +942,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Pokémon Sword](../../dm/games/0100ABF008968000/README.md): after the [GFPAK reader](#bnsh-entries-of-gfpak-archives), 38 shaders the opening drew were still missing; none was a patched copy of a split shader (the nearest ones of the same length differ in hundreds of bytes). `main` imports `glslcCompile` from `subsdk1` but never calls it and holds no GLSL source. The only zlib stream in `main` that inflates (`main+0x1c98ed9`, 39.5 MB) holds 3,155 shaders (3,015 distinct, 3,112 pixel and 43 vertex); they covered all 38.
 - **Check:** a temporary trace in `nvnProgramSetShaders` (the key's code and control addresses, a backtrace and the heap around them) showed control sections packed back to back with technique names such as `ps_BrightPassT1_THRESHOLD_LUMINANCE_S1` beside them; the names are in `main`, and so is the data.
 
+### Precompiled GLSLC outputs in zlib streams in main
+
+- **Symptom:** the shader split finds no shaders in `main` or the RomFS (`[RED] the shader split found no shaders in main or the RomFS`), while `main` imports `glslcCompile` and `DM_NVN_SHDUMP` dumps shaders at boot without `glslcCompile` being called.
+- **Cause:** the game links precompiled GLSLC outputs (`0x19866891`) directly into `main` as individual zlib streams rather than storing them uncompressed or in a RomFS archive.
+- **Fix:** `shader_split.py` scans `main` for valid zlib headers (`ZLIB_HEADERS`), peeks for `GLSLC_MAGIC` at decompressed offset 0 within a bounded chunked inflate (`_zlib_inflate_at`, capped at `GLSLC_ZLIB_MAX = 64 << 20` matching `hle_glslc.c`), skips consumed compressed bytes, and parses accepted outputs via `glslc_shaders(..., offsets=(0,))` (`glslc_zlib_streams`).
+- **Found on:** COTTON Fantasy (`0100F67016E1E000`, v0 / 1.00; no profile committed yet): `main` embeds 92 zlib-compressed GLSLC outputs (142 unique shaders: 64 vertex, 78 pixel, 86 variation pairs). All 6 shaders dumped at boot matched those outputs, and 142/142 built cleanly with 0 undecoded bindings.
+- **Check:** `dm/tools/tests/test_shader_readers.py` (`TestGlslcZlibStreams`) covers valid default and 12-bit-window zlib streams, non-GLSLC and fake-magic streams, non-zero-offset magic, stored-block wrapping, truncated/corrupt streams, and exact `GLSLC_ZLIB_MAX` boundaries.
+
 ### Loose control sections and code areas in main (Bink 2)
 
 - **Symptom:** two `[RED] shader … is not in the shader map` lines and `program has no vertex shader` as the opening movie starts; every movie drew white.

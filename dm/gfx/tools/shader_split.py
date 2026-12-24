@@ -37,6 +37,7 @@
 #   · HNSHV002 (Needle, Persona 5 Royal): NVN section descriptors in the shader containers embedded in main and the GSC files of its CPK archives, see needle_shaders
 #   · GFPAK (Game Freak, Pokémon Sword, Pokémon Legends: Arceus): BNSH entries of the archives under bin/archive (Sword's LZ4; Arceus's Oodle Kraken, decoded by the game's own decoder in the Mac host), see gfpak_members
 #   · .tfxo (Silicon Studio's YEBIS post effects, Pokémon Sword): control sections each followed by its code area, in a zlib stream in main, see tfxo_streams and tfxo_shaders
+#   · zlib-wrapped GLSLC outputs linked into main (COTTON Fantasy: 92 in main), see glslc_zlib_streams
 #   · Diablo III's packages (Diablo III: Eternal Collection's .cpk files, not CRI's): control sections each followed by its code area in the zlib streams of the game's SNO assets, see d3cpk.py and d3cpk_shaders
 #   · CASC (Blizzard's storage, Diablo II: Resurrected's data/*.data with text manifests, casc.py): every current file decoded and scanned; its shaders are SHAD containers of BTCD records, see casc_jobs and shad_shaders
 #   · control sections loose in main, in no GLSLC output or BNSH file (Advance Wars 1+2: Re-Boot Camp's Bink 2 shaders): paired with their code areas by data records or adjacency, see raw_shaders
@@ -3227,6 +3228,40 @@ def tfxo_streams(d, label):
         if head != TFXO: continue
         z = zlib.decompressobj(); x = z.decompress(d[m.start():])
         out += tfxo_shaders(x, f'{label}@{m.start():#x}')
+    return out
+
+GLSLC_ZLIB_MAX = 64 << 20   # matches hle_glslc.c's GLSLC output size limit
+
+def _zlib_inflate_at(mv, off, magic, max_out):
+    """Inflate a zlib stream at mv[off:] when its first bytes match magic and it finishes within max_out bytes.
+    Returns (inflated_bytes, end_offset) or (None, off)."""
+    z = zlib.decompressobj()
+    out = bytearray()
+    pos = off
+    n = len(mv)
+    while not z.eof:
+        if pos >= n: return None, off
+        end = min(pos + 65536, n)
+        try: chunk = z.decompress(mv[pos:end], max_out + 1 - len(out))
+        except zlib.error: return None, off
+        out += chunk
+        pos = end - len(z.unused_data)
+        if len(out) > max_out: return None, off
+        if len(out) >= len(magic) and out[:len(magic)] != magic: return None, off
+        if len(out) < len(magic) and z.eof: return None, off
+    return bytes(out), pos
+
+def glslc_zlib_streams(d, label):
+    """Precompiled GLSLC outputs linked into a module as zlib streams (COTTON Fantasy: 92 in main, each inflating to a complete output starting with GLSLC_MAGIC):
+    a stream is taken when its first 4 bytes inflate to GLSLC_MAGIC, the stream completes within GLSLC_ZLIB_MAX bytes, and glslc_shaders accepts it at offset 0"""
+    out, mv, skip_to = [], memoryview(d), 0
+    for m in ZLIB_HEADERS.finditer(d):
+        off = m.start()
+        if off < skip_to: continue
+        x, end = _zlib_inflate_at(mv, off, GLSLC_MAGIC, GLSLC_ZLIB_MAX)
+        if x is None: continue
+        skip_to = end
+        out += glslc_shaders(x, f'{label}@{off:#x}', need=False, offsets=(0,))
     return out
 
 RFRM, SNVN, NVN2 = b'RFRM', b'SNVN', b'NVN2'
@@ -9078,7 +9113,9 @@ def main():
                         if mma_has_bnsh(f):
                             f.seek(0)
                             found += mma_shaders(f.read(), mma_tbl, '/' + rel)
-        found += tfxo_streams(img, 'main' + ('@' + tag if tag else ''))   # YEBIS's effect file, a zlib stream in main (Pokémon Sword)
+        main_label = 'main' + ('@' + tag if tag else '')
+        found += tfxo_streams(img, main_label)   # YEBIS's effect file, a zlib stream in main (Pokémon Sword)
+        found += glslc_zlib_streams(img, main_label)   # zlib-wrapped GLSLC outputs linked into main (COTTON Fantasy)
         found += retro_main_forms(img, 'main' + ('@' + tag if tag else ''))   # Retro's startup material archive, LZSS in main (Donkey Kong Country: Tropical Freeze)
         if b'spel2:/Data/ShadersNX/' in img:
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))

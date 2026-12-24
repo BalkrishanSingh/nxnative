@@ -431,5 +431,53 @@ class TestMmaShaders(unittest.TestCase):
         self.assertEqual(ss.mma_shaders(no_sh, table, '/other.mma'), [])
 
 
+class TestGlslcZlibStreams(unittest.TestCase):
+    @staticmethod
+    def glslc_single(ctl: bytes, code: bytes) -> bytes:
+        hdr = bytearray(0x50)
+        hdr[:4] = ss.GLSLC_MAGIC
+        body = ctl + code
+        struct.pack_into('<I', hdr, 0x44, len(hdr) + len(body))
+        return bytes(hdr) + body
+
+    def test_extracts_valid_and_skips_invalid_streams(self):
+        from unittest import mock
+        ctl, code = fz.VS
+        good = self.glslc_single(ctl, code)
+        good_z = zlib.compress(good)
+        w12 = zlib.compressobj(wbits=12)
+        good_w12_z = w12.compress(good) + w12.flush()
+        other_z = zlib.compress(b'#version 320 es\nvoid main() {}\n')
+        fake_magic_z = zlib.compress(ss.GLSLC_MAGIC + b'\x00' * 0x80)
+        nonzero_off_z = zlib.compress(b'\x00' * 16 + good)
+        # Level-0 stored zlib stream wrapping a nested valid GLSLC stream inside an accepted output's tail must not be entered
+        stored_outer = zlib.compressobj(level=0)
+        nested_z = stored_outer.compress(good + good_z) + stored_outer.flush()
+        truncated_z = good_z[:-6]
+        prefix = b'\x00' * 8 + other_z + b'\xaa' * 4 + fake_magic_z + b'\xbb' * 4 + nonzero_off_z + b'\xcc' * 4 + truncated_z + b'\xdd' * 4
+        nested_off = len(prefix)
+        good_off = nested_off + len(nested_z) + 8
+        w12_off = good_off + len(good_z) + 8
+        blob = prefix + nested_z + b'\xee' * 8 + good_z + b'\xff' * 8 + good_w12_z + b'\x11' * 8
+        rows = ss.glslc_zlib_streams(blob, 'main')
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], (f'main@{nested_off:#x}#GLSLC@0x0', 'vs', ctl, code))
+        self.assertEqual(rows[1], (f'main@{good_off:#x}#GLSLC@0x0', 'vs', ctl, code))
+        self.assertEqual(rows[2], (f'main@{w12_off:#x}#GLSLC@0x0', 'vs', ctl, code))
+
+        # Exact size boundary: len(good) passes, len(good) - 1 is skipped
+        with mock.patch.object(ss, 'GLSLC_ZLIB_MAX', len(good)):
+            self.assertEqual(len(ss.glslc_zlib_streams(good_z, 'main')), 1)
+        with mock.patch.object(ss, 'GLSLC_ZLIB_MAX', len(good) - 1):
+            self.assertEqual(ss.glslc_zlib_streams(good_z, 'main'), [])
+
+    def test_skips_stream_with_corrupt_tail_after_magic(self):
+        ctl, code = fz.VS
+        good_z = zlib.compress(self.glslc_single(ctl, code))
+        corrupt = bytearray(good_z)
+        corrupt[-1] ^= 0xff   # flip adler32 trailer byte so head matches GLSLC_MAGIC before full inflate fails
+        self.assertEqual(ss.glslc_zlib_streams(bytes(corrupt), 'main'), [])
+
+
 if __name__ == '__main__':
     unittest.main()
