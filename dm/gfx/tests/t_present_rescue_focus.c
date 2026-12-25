@@ -18,3 +18,7 @@ extern int test_settling;
 int front_screen_settling(void) { return test_settling; }
 extern int test_covered;
 int front_window_covered(void) { return test_covered; }
+extern int test_builtin;
+int front_screen_builtin(void) { return test_builtin; }
+extern int test_detclock;
+int dm_detclock_enabled(void) { return test_detclock; }

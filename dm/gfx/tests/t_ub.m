@@ -10,7 +10,7 @@ int g_t_ub_var = 7, g_t_ub_var2 = -3;   // global variables found by @set via sy
 // Unit tests for the phase logic of same-process alternating measurement (DM_NVN_UB): no rendering is started, it only advances by frame number.
 // Configuration: two classes, 60 frames per phase. Phase order = baseline, a, baseline, b, baseline, a, ...; a = set g_t_ub_var=5 and drop keys abcd...; b = set g_t_ub_var2=9 and drop everything (*).
 int main(void) {
-    setenv("DM_NVN_UB", "a=@set:g_t_ub_var=5,abcd;b=@set:g_t_ub_var2=9,*;c=@set:g_no_such_var=1", 1); setenv("DM_NVN_UB_N", "60", 1);
+    setenv("DM_NVN_UB", "a=@set:g_t_ub_var=5,@set:g_dm_present_link=1,abcd;b=@set:g_t_ub_var2=9,*;c=@set:g_no_such_var=1", 1); setenv("DM_NVN_UB_N", "60", 1);
     struct { int f, v1, v2, skip_abcd, skip_other; const char *what; } T[] = {
         {0, 7, -3, 0, 0, "phase 0 baseline"}, {59, 7, -3, 0, 0, "phase 0 last frame"},
         {60, 5, -3, 1, 0, "phase 1 = a: variable 1 set, abcd dropped"}, {119, 5, -3, 1, 0, "phase 1 last frame"},
@@ -24,6 +24,7 @@ int main(void) {
     int ti = 0, n = (int)(sizeof T / sizeof T[0]);
     for (int f = 0; f <= 420 && ti < n; f++) { mtl_set_frame((uint64_t)f);
         if (f != T[ti].f) continue;
+        EXPECT("link override applied and restored", T[ti].v1 == 5, g_dm_present_link);
         char nm[96]; snprintf(nm, sizeof nm, "%s variable 1", T[ti].what); EXPECT(nm, T[ti].v1, g_t_ub_var);
         snprintf(nm, sizeof nm, "%s variable 2", T[ti].what); EXPECT(nm, T[ti].v2, g_t_ub_var2);
         snprintf(nm, sizeof nm, "%s drops abcd0123", T[ti].what); EXPECT(nm, T[ti].skip_abcd, ub_skip("abcd0123ffff0000"));

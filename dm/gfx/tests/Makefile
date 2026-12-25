@@ -16,7 +16,7 @@ CLANG = $(CCACHE) clang
 DEBUG ?= -g
 CFLAGS=-O1 $(DEBUG) -Wall -Wno-unused-function -I../nvn/include -I$(dir $(GAME_H)) -I$(dir $(MSL_H))
 GFX=$(filter-out ../nvn/hle_nvn.c,$(sort $(wildcard ../nvn/*.c ../nvn/*.m ../nvn/*.S ../tex/*.c ../tex/*.m)))
-GFX_H=$(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
+GFX_H=../../host/sleep_precise.h $(wildcard ../nvn/*.h ../nvn/*.inc ../nvn/include/*.h ../tex/*.h) ../../host/hle.h ../../host/registration.h $(GAME_H) $(MSL_H)
 .DEFAULT_GOAL := t_nvn   # the profile header rule comes first, so keep the default goal as before
 # Regenerated on every make (host_msl_force), by the host Makefile: a header from an older game.py lacks newer defines; game.py writes it only when it changes, so an unchanged header rebuilds no test
 $(GAME_H): host_msl_force
@@ -313,7 +313,7 @@ t_lod_clamp: $(OBJ_DIR)/t/t_lod_clamp.m.o $(MTL_T_OBJ)
 check_t_lod_clamp: t_lod_clamp
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_lod_clamp
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_lod_clamp
-t_pace: t_pace.c ../nvn/nvn_pace.h
+t_pace: t_pace.c ../nvn/nvn_pace.h ../nvn/nvn_frame_delay.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
 	$(CC) -std=c11 -O2 -g -Wall -Wextra -Werror -o $@ $<
@@ -512,6 +512,7 @@ t_present_rescue: $(OBJ_DIR)/t/t_present_rescue.m.o $(OBJ_DIR)/t/t_present_rescu
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_present_rescue
 check_t_present_rescue: t_present_rescue
+	./t_present_rescue --delay
 	MTL_DEBUG_LAYER=1 ./t_present_rescue --metal
 t_present_alloc: $(OBJ_DIR)/t/t_present_alloc.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1141,6 +1142,7 @@ t_gl_imports: $(OBJ_DIR)/t/t_gl_imports.m.o $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_gl_imports gl-imports gl-imports-cpu gl-arguments
 check_t_gl_imports: t_gl_imports
+	./t_gl_imports --pace
 	MTL_DEBUG_LAYER=1 ./t_gl_imports
 	MTL_DEBUG_LAYER=1 ./t_gl_imports --stubs
 gl-arguments: t_gl_imports
@@ -1150,6 +1152,7 @@ gl-arguments: t_gl_imports
 	    DM_GL_CAPTURE_COMPILER="$(abspath ../tools/gl_shaders.py)" ./t_gl_imports --capture
 gl-imports: check_t_gl_imports
 gl-imports-cpu: t_gl_imports
+	./t_gl_imports --pace
 	MTL_DEBUG_LAYER=1 ./t_gl_imports --cpu
 	MTL_DEBUG_LAYER=1 ./t_gl_imports --cpu --stubs
 check_t_vk_desc: RUN_ENV = MTL_DEBUG_LAYER=1

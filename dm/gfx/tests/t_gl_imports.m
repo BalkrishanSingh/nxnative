@@ -3626,6 +3626,29 @@ static uint64_t test_screen_wait_stub(double period) {
     g_test_screen_wait.period = period;
     return g_test_screen_wait.ret;
 }
+// Run the same pacing path without a Metal device. The delay must start after the
+// next deadline has been anchored, and interval zero bypasses both waits.
+static int delay_calls;
+static uint64_t delay_anchor;
+static uint64_t test_delay(uint64_t period) {
+    assert(period == 1000000000ull / 60 && g_next_swap == delay_anchor && g_test_screen_wait.calls == 1);
+    delay_calls++;
+    return 6000000;
+}
+static void test_swap_pace(void) {
+    g_gl_link_active = test_link_inactive;
+    g_gl_screen_wait = test_screen_wait_stub;
+    g_gl_frame_delay = test_delay;
+    S.swap_interval = 1;
+    g_next_swap = now_ns() - 1000000;
+    delay_anchor = g_next_swap + 1000000000ull / 60;
+    swap_pace(1);
+    assert(delay_calls == 1 && g_next_swap == delay_anchor);
+    S.swap_interval = 0;
+    swap_pace(1);
+    assert(delay_calls == 1 && g_test_screen_wait.calls == 1);
+    puts("EGL swap pacing: OK");
+}
 static void test_egl_swap_screen_wait(void) {
     int (*saved_link)(void) = g_gl_link_active;
     uint64_t (*saved_wait)(double) = g_gl_screen_wait;
@@ -3671,6 +3694,7 @@ static void test_egl_swap_screen_wait(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--pace")) { test_swap_pace(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
     int stubs = 0, cpu = 0; const char *fixture = NULL;
@@ -3678,7 +3702,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--stubs")) stubs = 1;
         else if (!strcmp(argv[i], "--cpu")) cpu = 1;
         else if (!strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
-        else { fprintf(stderr, "usage: %s [--cpu] [--stubs] [--fixture DIR] or %s --capture\n", argv[0], argv[0]); return 2; }
+        else { fprintf(stderr, "usage: %s [--pace] or [--cpu] [--stubs] [--fixture DIR] or %s --capture\n", argv[0], argv[0]); return 2; }
     }
     if (fixture) setenv("DM_MSL_DIR", fixture, 1);
     setenv("DM_GL_STUBS", stubs ? "1" : "0", 1);

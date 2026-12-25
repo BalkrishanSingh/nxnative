@@ -15,6 +15,7 @@
 #include "../tex/nvn_deswizzle.h"
 #include "nvn_mtl.h"
 #include "nvn_pace.h"
+#include "nvn_frame_delay.h"
 #include "nvn_fstep.h"
 #include "nvn_rt.h"
 #include "nvn_raytrace.h"
@@ -2853,7 +2854,7 @@ void mtl_barrier_stats(uint64_t *skip, uint64_t *full);
 extern uint32_t mtl_present_qos(void);
 static _Atomic uint64_t g_frame;
 static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
-static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
+static uint64_t g_fs_start, g_fs_wait, g_fs_delay;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
 // Host-known pauses and window transitions (nvn_fstep.h settle): focus regained (hle_oe.c dm_focus_in_since; weak 0 in nvn_mtl.m for graphics unit tests), graphics resumed,
 // or front-end window size/visibility/screen/fullscreen changes (dm_fstep_settle). Snapshotted at g_fs_start alongside the frame's start time so a pause between AcquireTexture
 // and Present lands on the frame whose [prev, st] span actually covers it instead of being consumed on the prior on-time frame
@@ -2963,7 +2964,7 @@ static inline uint64_t acq_rem_ns(uint64_t timeout_ns, uint64_t deadline) {
     return now >= deadline ? 0 : deadline - now;
 }
 static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t deadline, int *waited) {
-    uint64_t now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0, drain_ns = 0;
+    uint64_t now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0, drain_ns = 0, delay_ns = 0;
     int follow = 1;
     if (!dm_detclock_enabled()) {
         uint64_t period = present_period(o), p0 = now_ns(); int snap = mtl_snap_on();
@@ -2996,6 +2997,10 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
             uint64_t sw = 0;
             if (!mtl_present_screen_wait_timeout(period / 1e9, acq_rem_ns(timeout_ns, deadline), &sw)) return 0;   // without the display link: until the screen has caught up (nvn_mtl.m, DM_PRESENT_DEPTH)
             if (sw) { *waited = 1; atomic_store(&g_screen_at, now_ns()); }
+            if (!follow && acq_rem_ns(timeout_ns, deadline)) {
+                delay_ns = mtl_present_frame_delay_until(period, deadline);
+                if (delay_ns) { *waited = 1; trow(g_frame, "@frame_delay_ms", delay_ns / 1e6); }
+            }
         }
         drain_ns = mtl_link_drain_take_ns();   // with it: the ticks a drain of standing frames added to the link's wait
         pace_ns = now_ns() - p0;
@@ -3020,11 +3025,11 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
         pace_ns += sa;
     }
     atomic_fetch_add(&g_acq_wait_ns, pace_ns);
-    uint64_t woke = wait ? now_ns() : at;
+    uint64_t woke = wait ? now_ns() - delay_ns : at;
     trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);   // a display-link tick can wake the acquire before the slot
     pthread_mutex_lock(&acq_mu);
     o->follow = follow;   // the beat paces this frame only where the branches above waited for the slot time (nvn_pace_follow)
-    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
+    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_delay = delay_ns; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
     else g_fs_drain_late += drain_ns;
     pthread_mutex_unlock(&acq_mu);
     return 1;
@@ -4006,14 +4011,21 @@ static void fstep_tick(const win_t *o, int c) {
     const double v = 1e9 / fstep_hz();
     const int t120 = fstep_t120(), kv = t120 ? 2 : 1;   // ticks per 1/60 s vsync
     pthread_mutex_lock(&acq_mu);
-    uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait;
+    uint64_t st = g_fs_start, pw = g_fs_wait;
+    static uint64_t prev_delay;
+    prev_delay = c ? nvn_delay_fstep(&st, &pw, g_fs_delay, prev_delay) : 0;
+    if (!st) st = now_ns();
+    g_fs_delay = 0;
     uint64_t f_at = g_fs_start ? g_fs_focus_at : dm_focus_in_since();
     uint64_t s_at = g_fs_start ? g_fs_settle_at : atomic_load(&g_fs_settle_seq);
     uint64_t fs_drain = g_fs_drain, fs_drain_late = g_fs_drain_late;
     g_fs_start = g_fs_wait = g_fs_drain = g_fs_drain_late = 0;
     pthread_mutex_unlock(&acq_mu);
-    // A drain of standing frames (g_fs_drain) comes out of the frame's time as far as it made the frame longer than its hold (nvn_fstep_drain_cut)
     static uint64_t drain_before;   // a drain in a later acquire of the previous frame: in this frame's time since that start, not in its pacing wait
+    // A disabled step still consumes this acquire when testing delay. Restart
+    // the measurement on re-entry instead of charging for the skipped presents.
+    if (!c) { prev = drain_before = 0; return; }
+    // A drain of standing frames (g_fs_drain) comes out of the frame's time as far as it made the frame longer than its hold (nvn_fstep_drain_cut)
     static uint64_t drain_n, drain_cut;   // frames a drain shortened and the time cut (ns), for the 1800-present line
     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
     int settled = prev && (f_at != seen_focus || s_at != seen_settle);
@@ -4145,7 +4157,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         else if (c == 30 && was > 30 && nvn_fstep_target(dm_fps_state) > 30) snprintf(why, sizeof why, " (40 fps not shown here: the line above)");
         char kw[256] = ""; const char *kwhy; if (c) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);
         LOG("[nvn] frame step cap %d → %d fps at present %llu%s%s", was, c, (unsigned long long)o->presents, why, kw); was = c; } }
-    if (c) fstep_tick(o, c);
+    if (c || mtl_present_delay_configured()) fstep_tick(o, c);
     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
     static uint64_t prev_in, prev_out, prev_pass, prev_draw;
     present_cfg(o);

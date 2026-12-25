@@ -46,6 +46,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_border.h"
 #include "nvn_rows.h"
 #include "nvn_primitive.h"
+#include "nvn_frame_delay.h"
 #include "nvn_link_drain.h"
 #include "nvn_link_latch.h"
 #include "nvn_gpu_keep.h"
@@ -79,6 +80,7 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include "nvn_hmap.h"
 #include "nvn_owner.h"   // the serial tables (serial_put, tex_put, tex_get, the pins, the held counts) and their lock g_smu
 #include "../../host/dm.h"
+#include "../../host/sleep_precise.h"
 #include "../../host/front_mac_present.h"
 #import <CommonCrypto/CommonDigest.h>
 #include <stdarg.h>
@@ -250,7 +252,7 @@ static _Atomic int g_present_suspended;
 static NSMutableArray *g_ext_retire;   // Under g_pq_mu: released external textures (mtl_ext_tex_release) waiting for the presents in flight; retired when g_pq_inflight reaches 0
 static void ext_retire(NSArray *textures);
 #define EXT_SERIAL (1ull << 62)   // mtl_ext_tex's serials: external producers' textures, which the present path owns (never pinned, never on the deferred-release queue)
-int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
+_Atomic int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LINK, modified directly during same-process alternating measurement): 0 = acquire the drawable itself; 1 = display link at 60 Hz; 2 = display link at 120 Hz, the game presents a frame every other display-link tick
 static int g_present_latency;   // DM_PRESENT_LATENCY: the display link's frame latency in a window and in fullscreen alike (0 = not set: link_latency picks it)
 static _Atomic int g_present_link_env;   // Whether DM_PRESENT_LINK was set at startup
 // Under g_pq_mu: the newest ticket the present queue has handed on: dropped, committed, or completed on the GPU. From then on the game may write the texture that present showed.
@@ -6157,11 +6159,17 @@ void mtl_ub_present(double iv) {   // Called once per frame by the present threa
 }
 // Registered runtime switches: name → address. Main-program symbols of an iOS release build are not in the dynamic symbol table and dlsym cannot find them (in the first real-device round all four categories were "global variable not found" and the whole round was wasted),
 // so a switch to be measured on a real device must have a line added here; on Mac / in unit tests unregistered ones are still looked up by symbol name.
-static int *ub_var(const char *nm) {
-    extern int g_dm_present_link;
-    static const struct { const char *n; int *p; } t[] = { {"g_dm_present_link", &g_dm_present_link} };
+static void *ub_var(const char *nm) {
+    static const struct { const char *n; void *p; } t[] = { {"g_dm_present_link", &g_dm_present_link} };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(nm, t[i].n)) return t[i].p;
     return dlsym(RTLD_DEFAULT, nm);
+}
+// The presentation and acquire threads read the link mode while a phase changes.
+static int ub_exchange(void *p, int value) {
+    if (p == &g_dm_present_link) return atomic_exchange(&g_dm_present_link, value);
+    int *v = p, old = *v;
+    *v = value;
+    return old;
 }
 static void ub_frame(uint64_t f) {
     if (g_ub_n < 0) { g_ub_n = 0; const char *e = getenv("DM_NVN_UB"), *n = getenv("DM_NVN_UB_N"); if (n && atoi(n) >= 60) g_ub_N = atoi(n);
@@ -6178,13 +6186,13 @@ static void ub_frame(uint64_t f) {
         int c0 = atomic_load(&g_ubp_c[0]), c1 = atomic_load(&g_ubp_c[1]), c2 = atomic_load(&g_ubp_c[2]), c3 = atomic_load(&g_ubp_c[3]), n_ = c0 + c1 + c2;
         MLOG("UB present %llu %s frames %d mean %.3f ms 2 ticks %d 3 ticks %d 4+ ticks %d discarded %d", (unsigned long long)pp, pc < 0 ? "base" : g_ub_name[pc], n_, n_ ? atomic_load(&g_ubp_sum_us) / 1000.0 / n_ : 0.0, c0, c1, c2, c3); }
     int nc = (ph & 1) ? (int)((ph / 2) % (uint64_t)g_ub_n) : -1;
-    static int *sp[16]; static int sv[16], ns;   // Variables set by the previous phase: restore first
-    for (int i = 0; i < ns; i++) *sp[i] = sv[i]; ns = 0;
+    static void *sp[16]; static int sv[16], ns;   // Variables set by the previous phase: restore first
+    for (int i = 0; i < ns; i++) ub_exchange(sp[i], sv[i]); ns = 0;
     for (int i = 0; nc >= 0 && i < g_ub_nk[nc] && ns < 16; i++) { const char *k = g_ub_keys[nc][i]; if (strncmp(k, "@set:", 5)) continue;
         char nm[48]; const char *eq = strchr(k, '='); if (!eq) continue; size_t l = (size_t)(eq - (k + 5)); if (l >= sizeof nm) continue; memcpy(nm, k + 5, l); nm[l] = 0;
-        int *a_ = ub_var(nm); static int bad, ok;
+        void *a_ = ub_var(nm); static int bad, ok;
         if (!a_) { if (bad++ < 8) MLOG("[RED] DM_NVN_UB: global variable not found: %s (on a device, register it in the ub_var table first)", nm); continue; }
-        sp[ns] = a_; sv[ns] = *a_; ns++; *a_ = atoi(eq + 1); if (ok++ < 8) MLOG("DM_NVN_UB: %s = %d (was %d)", nm, atoi(eq + 1), sv[ns - 1]); }
+        sp[ns] = a_; sv[ns] = ub_exchange(a_, atoi(eq + 1)); ns++; if (ok++ < 8) MLOG("DM_NVN_UB: %s = %d (was %d)", nm, atoi(eq + 1), sv[ns - 1]); }
     atomic_store(&g_ub_cur, nc);
 }
 static int ub_skip(const char *key) {   // Whether this phase should drop draws of this fragment shader
@@ -40656,6 +40664,9 @@ void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b) { 
 static double g_pres_tin[PRING];
 static _Atomic uint64_t g_pres_seen, g_sdw_n, g_sdw_ns, g_sdw_to;   // the newest ticket seen; the acquires that waited for the screen, their time, and those that timed out
 static int g_sdw_depth = -1;
+static int g_link_owns_layer;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
+static _Atomic uint64_t g_delay_cap_ns;
+static uint64_t g_delay_ticket, g_delay_end;   // newest present GPU finish under g_pq_mu
 static uint64_t g_pres_frm[PRING];   // by ticket: the game frame its present was recorded in (pq_item.frame)
 static _Atomic uint64_t g_rec_frame, g_seen_frame;   // the frame of the game's newest recorded present (mtl_present_recorded, the game's thread) and of the newest present shown or dropped
 void mtl_present_recorded(uint64_t frame) { uint64_t w = atomic_load(&g_rec_frame); while (frame > w && !atomic_compare_exchange_weak(&g_rec_frame, &w, frame)) {} }
@@ -41481,6 +41492,10 @@ static void present_completed(uint64_t ticket, int alloc_i, id<MTL4CommitFeedbac
     if (pin_serial) mtl_tex_unpin(pin_serial);
     pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pq_done_catchup_locked(); pthread_cond_broadcast(&g_pq_cv);
     NSArray *retire = nil; if (!g_pq_inflight && g_ext_retire.count) { retire = g_ext_retire; g_ext_retire = nil; }   // every present committed before their release has completed
+    if (g_delay_cap_ns && !g_link_owns_layer && ticket > g_delay_ticket && fx_kind >= 0 && !f.error && gpu_time_valid(f.GPUStartTime, f.GPUEndTime)) {
+        g_delay_ticket = ticket;
+        g_delay_end = (uint64_t)(f.GPUEndTime * 1e9);
+    }
     if (fx_kind >= 0) present_gpu_note(f.GPUEndTime - f.GPUStartTime, fx_kind);
     pthread_mutex_unlock(&g_pq_mu);
     if (retire) ext_retire(retire);
@@ -42133,7 +42148,6 @@ static struct timespec link_deadline(uint64_t ns);
 @end
 
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
-static int g_link_owns_layer;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
 static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && !atomic_load(&g_covered) && !atomic_load(&g_vrr_no_link) && g_link != nil; }
 // Screens whose refresh rate is not a multiple of the link's (144 or 165 Hz against 60 or 30): asked for 60 Hz, the system fires the link on every third refresh of a 165 Hz screen,
 // 55 Hz, and a game paced by the link runs at 55 fps (27.5 at 30). There the link runs at the screen's rate and only the refreshes nearest a steady clock of the wanted rate count as
@@ -43014,6 +43028,11 @@ static void present_screen_init(void) {
     if (g_sdw_mode >= 0) return;
     const char *e = getenv("DM_PRESENT_DEPTH"); int d = e && *e ? atoi(e) : 1; g_sdw_depth = d < 0 ? 0 : d > PQ ? PQ : d;
     g_sdw_mode = sw_mode("DM_PRESENT_SCREEN", 1);
+#if TARGET_OS_OSX
+    int cap = nvn_delay_cap_ms(getenv("DM_PRESENT_DELAY"));
+    if (cap < 0) MLOG("present: ignoring invalid DM_PRESENT_DELAY (expected 0 to 12 ms)");
+    g_delay_cap_ns = cap > 0 && g_sdw_depth == 1 && g_sdw_mode == 1 && !mtl_snap_on() ? (uint64_t)cap * 1000000 : 0;
+#endif
     MLOG("present: without the display link the acquire waits until at most %d present(s) queued are not yet on screen (DM_PRESENT_DEPTH; DM_PRESENT_SCREEN %s)", g_sdw_depth, g_sdw_mode == 1 ? "on" : g_sdw_mode ? "ab" : "off");
 }
 int mtl_present_screen_ready(void) {
@@ -43066,6 +43085,112 @@ int mtl_present_screen_wait_timeout(double period, uint64_t timeout_ns, uint64_t
     if (waited) { atomic_fetch_add(&g_sdw_n, 1); atomic_fetch_add(&g_sdw_ns, dt); if (waited_ns) *waited_ns = dt; }
     if (to) { atomic_fetch_add(&g_sdw_to, 1); static int nred; if (nred++ < 3) MLOG("present: the screen reported no frame for %.0f ms while %llu presents wait (newest seen %llu); the acquire stops waiting for the screen until it reports again", 2 * period * 1e3, (unsigned long long)g_pq_in, (unsigned long long)atomic_load(&g_pres_seen)); }
     return ok;
+}
+int mtl_present_delay_configured(void) { return g_delay_cap_ns != 0; }
+
+// The link can change at runtime. Do not carry a warm estimate through a mode change.
+static unsigned g_delay_reasons[NVN_DELAY_REASONS];
+static unsigned g_delay_cur_zero, g_delay_cur_rec;
+static uint64_t present_delay_plan_why_until(uint64_t period_ns, uint64_t deadline_ns, uint64_t *from, unsigned *reason, unsigned *flags) {
+    if (reason) *reason = NVN_DELAY_NONE;
+    if (flags) *flags = 0;
+    uint64_t cap = g_delay_cap_ns;
+    if (!cap) return 0;
+    int eligible = period_ns == 1000000000ull / 60 && !g_classic && !dm_detclock_enabled() &&
+        !mtl_vrr_fps() && front_fullscreen() && front_screen_builtin() && !front_screen_variable_refresh() &&
+        front_screen_max_fps() == 60 && !front_screen_settling() && dm_focus_now() == 1 && !front_window_covered();
+    static nvn_frame_delay state;
+    pthread_mutex_lock(&g_pq_mu);
+    uint64_t now = now_ns();
+    if (now >= deadline_ns) { pthread_mutex_unlock(&g_pq_mu); return 0; }
+    if (!eligible || g_dm_present_link || g_link_owns_layer || g_sdw_silent ||
+        atomic_load(&g_covered) || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) {
+        if (state.ticket) g_delay_reasons[NVN_DELAY_MODE]++;
+        state = (nvn_frame_delay){0};
+        g_delay_cur_zero = g_delay_cur_rec = 0;
+        pthread_mutex_unlock(&g_pq_mu);
+        return 0;
+    }
+    uint64_t ticket = atomic_load(&g_pres_seen);
+    double tt = mtl_presented_time(ticket);
+    int queue_gap = g_pq_in != ticket + 1;
+    uint64_t end = !queue_gap && g_delay_ticket == g_pq_in ? g_delay_end : 0;
+    uint64_t max_delay_ns = deadline_ns == UINT64_MAX ? UINT64_MAX : deadline_ns - now;
+    *from = now;
+    unsigned r = NVN_DELAY_NONE, fl = 0;
+    uint64_t delay = nvn_delay_next_why(&state, ticket, tt > 0 ? (uint64_t)(tt * 1e9) : 0, end, now, cap, &r, &fl);
+    // Attribute queue/ticket mismatch separately from missing GPU completion callbacks.
+    if (r == NVN_DELAY_MISSING && queue_gap) r = NVN_DELAY_TICKET;
+    if (delay > max_delay_ns) {
+        delay = max_delay_ns;
+        state.delay = delay;
+        state.release = now + delay;
+    }
+    if (reason) *reason = r;
+    if (flags) *flags = fl;
+    pthread_mutex_unlock(&g_pq_mu);
+    return delay;
+}
+static uint64_t present_delay_plan_why(uint64_t period_ns, uint64_t *from, unsigned *reason, unsigned *flags) {
+    return present_delay_plan_why_until(period_ns, UINT64_MAX, from, reason, flags);
+}
+static uint64_t present_delay_plan(uint64_t period_ns, uint64_t *from) {
+    return present_delay_plan_why_until(period_ns, UINT64_MAX, from, NULL, NULL);
+}
+// NVN acquires (clamped to deadline_ns on bounded waits) and paced EGL swaps, after anchoring their clocks.
+uint64_t mtl_present_frame_delay_until(uint64_t period_ns, uint64_t deadline_ns) {
+    uint64_t now = 0;
+    unsigned reason = NVN_DELAY_NONE, flags = 0;
+    uint64_t delay = present_delay_plan_why_until(period_ns, deadline_ns, &now, &reason, &flags);
+    if (!now) return 0;
+    if (delay) {
+        sleep_precise(now + delay);
+        uint64_t elapsed = now_ns() - now;
+        if (elapsed < delay) delay = elapsed;   // overshoot remains real frame time
+    }
+    static struct {
+        unsigned count, delayed, rec_frames, work_zero, work_lim, max_zero, max_rec;
+        uint64_t sum;
+    } st;
+    pthread_mutex_lock(&g_pq_mu);
+    if (reason != NVN_DELAY_NONE && reason < NVN_DELAY_REASONS) g_delay_reasons[reason]++;
+    st.delayed += delay > 0;
+    st.sum += delay;
+    if (delay) { g_delay_cur_zero = 0; g_delay_cur_rec = 0; }
+    else {
+        if (++g_delay_cur_zero > st.max_zero) st.max_zero = g_delay_cur_zero;
+        if (flags & NVN_DELAY_F_RECOVERY) { st.rec_frames++; if (++g_delay_cur_rec > st.max_rec) st.max_rec = g_delay_cur_rec; }
+        else { g_delay_cur_rec = 0; if (flags & NVN_DELAY_F_WORK_ZERO) st.work_zero++; }
+    }
+    if (flags & NVN_DELAY_F_WORK_LIM) st.work_lim++;
+    unsigned report = ++st.count == 300, applied = st.delayed;
+    unsigned rf = st.rec_frames, wz = st.work_zero, wl = st.work_lim, mz = st.max_zero, mr = st.max_rec;
+    unsigned rs[NVN_DELAY_REASONS];
+    uint64_t total = st.sum;
+    if (report) {
+        memcpy(rs, g_delay_reasons, sizeof rs);
+        memset(g_delay_reasons, 0, sizeof g_delay_reasons);
+        memset(&st, 0, sizeof st);
+        g_delay_cur_zero = g_delay_cur_rec = 0;
+    }
+    pthread_mutex_unlock(&g_pq_mu);
+    if (report) {
+        unsigned resets = 0;
+        for (unsigned i = 1; i < NVN_DELAY_REASONS; i++) resets += rs[i];
+        if (applied == 300 && !resets && !wl)
+            MLOG("present: adaptive frame delay applied to 300 of 300 frames, mean %.2f ms across all 300", total / 3e8);
+        else
+            MLOG("present: adaptive frame delay applied to %u of 300 frames, mean %.2f ms across all 300 "
+                 "(rec %u, max_rec %u, max0 %u, work0 %u, wlim %u; short %u, full %u, over %u, end %u, cad %u, tkt %u, wake %u, mode %u, init %u)",
+                 applied, total / 3e8, rf, mr, mz, wz, wl,
+                 rs[NVN_DELAY_NEAR_SHORT], rs[NVN_DELAY_NEAR_FULL], rs[NVN_DELAY_OVERRUN],
+                 rs[NVN_DELAY_MISSING], rs[NVN_DELAY_CADENCE], rs[NVN_DELAY_TICKET],
+                 rs[NVN_DELAY_WAKE], rs[NVN_DELAY_MODE], rs[NVN_DELAY_INIT]);
+    }
+    return delay;
+}
+uint64_t mtl_present_frame_delay(uint64_t period_ns) {
+    return mtl_present_frame_delay_until(period_ns, UINT64_MAX);
 }
 uint64_t mtl_present_screen_wait(double period) {
     uint64_t dt = 0;

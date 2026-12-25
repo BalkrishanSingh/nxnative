@@ -44,6 +44,8 @@ int test_game_fps = 60;
 int test_screen_hz;   // the screen's maximumFramesPerSecond (front_screen_max_fps); 0 = not known, as the graphics layer's weak default
 int test_match_fps;   // the last rate link_sync asked the screen for (front_screen_match)
 int test_settling;
+int test_builtin = 1;
+int test_detclock;
 static void *test_layer;
 uint64_t test_focus_since;
 void *front_metal_layer(void) { return test_layer; }
@@ -55,6 +57,7 @@ static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static void reset(void) {
     test_now = 10000000000ull; test_focus = 1; test_focus_since = 0; test_covered = 0; atomic_store(&g_covered, 0);
+    test_builtin = 1; test_detclock = 0; g_classic = 0; mtl_set_vrr_fps(0); mtl_set_present_suspended(0);
     atomic_store(&g_vrr_no_link, 0); g_fg_mode = 0;
     g_dm_present_link = 1; g_rescue_mode = 0; g_rescue_back_ns = 3000000000ull; g_rescue_n = 0;
     g_link_probe_pending = 0; g_link_probe_at = 0; g_link_probe_fail = 0;
@@ -598,8 +601,135 @@ static void metal_lifecycle(void) {
     CHECK("present thread can take a real drawable after rescue", drawable != nil);
     [drawable present]; g_link_started = 0;
 }
+// Feed the actual no-link planner independent presentation and completion tickets.
+static void frame_delay(void) {
+    reset(); test_fullscreen = 1; test_screen_hz = 60; test_variable_refresh = 0;
+    g_sdw_mode = -1; test_settling = 0;
+    setenv("DM_PRESENT_DELAY", "6", 1); setenv("DM_PRESENT_SCREEN", "1", 1);
+    setenv("DM_PRESENT_DEPTH", "0", 1); present_screen_init();
+    CHECK("depth zero suppresses the experiment", !mtl_present_delay_configured());
+    g_sdw_mode = -1; setenv("DM_PRESENT_DEPTH", "1", 1); setenv("DM_PRESENT_SCREEN", "0", 1); present_screen_init();
+    CHECK("DM_PRESENT_SCREEN=0 suppresses the experiment", !mtl_present_delay_configured());
+    g_sdw_mode = -1; g_ab_len = -1; setenv("DM_AB", "60", 1); setenv("DM_PRESENT_SCREEN", "ab", 1); present_screen_init();
+    CHECK("DM_PRESENT_SCREEN=ab suppresses the experiment", !mtl_present_delay_configured());
+    g_ab_len = -1; unsetenv("DM_AB"); g_sw_n = 0;
+    g_sdw_mode = -1; setenv("DM_PRESENT_SCREEN", "1", 1); present_screen_init();
+    const uint64_t period = 1000000000 / 60;
+    uint64_t from = 0, delay = 0;
+    CHECK("initial link suppresses the configured delay", mtl_present_delay_configured() && !present_delay_plan(period, &from) && !from);
+    mtl_link_mode_set(0);
+    CHECK("wait for the link to release the layer", !present_delay_plan(period, &from) && !from);
+    g_link_owns_layer = 0;
+    for (uint64_t i = 1; i <= 240; i++) {
+        test_now += period;
+        nvn_present_history_put(&g_present_history, i, (test_now - 500000) / 1e9);
+        g_pres_seen = i; g_pq_in = g_delay_ticket = i + 1;
+        g_delay_end = test_now - period + delay + 4000000;
+        delay = present_delay_plan(period, &from);
+    }
+    CHECK("no link: the adaptive delay stops at the 6 ms safety cap", delay == 6000000 && from == test_now);
+    // Bounded acquire clamp keeps both the planned delay and next frame's ramp/release baseline aligned.
+    test_now += period;
+    nvn_present_history_put(&g_present_history, 241, (test_now - 500000) / 1e9);
+    g_pres_seen = 241; g_pq_in = g_delay_ticket = 242;
+    g_delay_end = test_now - period + delay + 4000000;
+    unsigned rsn = 0, fl = 0;
+    from = 0;
+    g_delay_reasons[NVN_DELAY_MODE] = 0;
+    CHECK("expired deadline skips delay without resetting state", !present_delay_plan_why_until(period, test_now, &from, &rsn, &fl) && !from && !g_delay_reasons[NVN_DELAY_MODE]);
+    test_focus = 2;
+    CHECK("expired deadline while ineligible skips without resetting state", !present_delay_plan_why_until(period, test_now - 1, &from, &rsn, &fl) && !from && !g_delay_reasons[NVN_DELAY_MODE]);
+    CHECK("direct expired mtl_present_frame_delay_until skips cleanly", !mtl_present_frame_delay_until(period, test_now) && !g_delay_reasons[NVN_DELAY_MODE]);
+    test_focus = 1;
+    delay = present_delay_plan_why_until(period, test_now + 2000000, &from, &rsn, &fl);
+    CHECK("bounded acquire clamps planned delay to deadline", delay == 2000000 && from == test_now);
+    // work = 12 ms with release = prev + 2 ms -> slack = 1.667 ms (< 2.1 ms ramp cap).
+    // Distinguishes release = prev + 2 ms (1.667 ms) from prev + 0 ms (0 ms) and prev + 6 ms (2.1 ms).
+    test_now += period;
+    nvn_present_history_put(&g_present_history, 242, (test_now - 500000) / 1e9);
+    g_pres_seen = 242; g_pq_in = g_delay_ticket = 243;
+    g_delay_end = test_now - period + 2000000 + 12000000;
+    delay = present_delay_plan_why_until(period, UINT64_MAX, &from, &rsn, &fl);
+    CHECK("next frame after clamp uses clamped release baseline", delay == 1666666);
+    test_now += period;
+    nvn_present_history_put(&g_present_history, 243, (test_now - 500000) / 1e9);
+    g_pres_seen = 243; g_pq_in = g_delay_ticket = 244;
+    g_delay_end = test_now - period + delay + 4000000;
+    CHECK("direct bounded mtl_present_frame_delay_until returns cleanly", !mtl_present_frame_delay_until(period, test_now + 200000));
+    test_now += period;
+    nvn_present_history_put(&g_present_history, 244, (test_now - 500000) / 1e9);
+    g_pres_seen = 244; g_pq_in = 245;
+    CHECK("stale completion ticket: stop delaying immediately", !present_delay_plan_why(period, &from, &rsn, &fl) && rsn == NVN_DELAY_MISSING && (fl & NVN_DELAY_F_RECOVERY));
+    test_now += period;
+    nvn_present_history_put(&g_present_history, 245, (test_now - 500000) / 1e9);
+    g_pres_seen = 245; g_pq_in = 247; g_delay_ticket = 247;
+    CHECK("queue gap remaps to ticket discontinuity", !present_delay_plan_why(period, &from, &rsn, &fl) && rsn == NVN_DELAY_TICKET);
+    from = 0;
+    g_delay_reasons[NVN_DELAY_MODE] = 0;
+    test_focus = 2;
+    CHECK("unfocused: no delay", !present_delay_plan(period, &from) && !from && g_delay_reasons[NVN_DELAY_MODE] == 1 && !g_delay_cur_zero && !g_delay_cur_rec);
+    CHECK("repeated ineligible call does not double-count mode reset", !present_delay_plan(period, &from) && g_delay_reasons[NVN_DELAY_MODE] == 1);
+    test_focus = 1;
+    CHECK("30 fps: no delay", !present_delay_plan(2 * period, &from) && !from);
+    test_variable_refresh = 1;
+    CHECK("variable refresh: no delay", !present_delay_plan(period, &from) && !from);
+    test_variable_refresh = 0;
+    test_builtin = 0;
+    CHECK("non-builtin display: no delay", !present_delay_plan(period, &from) && !from);
+    test_builtin = 1;
+    test_fullscreen = 0;
+    CHECK("windowed: no delay", !present_delay_plan(period, &from) && !from);
+    test_fullscreen = 1;
+    test_covered = 1;
+    CHECK("covered window: no delay", !present_delay_plan(period, &from) && !from);
+    test_covered = 0;
+    test_settling = 1;
+    CHECK("settling screen: no delay", !present_delay_plan(period, &from) && !from);
+    test_settling = 0;
+    g_classic = 1;
+    CHECK("classic Metal: no delay", !present_delay_plan(period, &from) && !from);
+    g_classic = 0;
+    test_detclock = 1;
+    CHECK("deterministic clock: no delay", !present_delay_plan(period, &from) && !from);
+    test_detclock = 0;
+    mtl_set_vrr_fps(50);
+    CHECK("Switch 2 VRR: no delay", !present_delay_plan(period, &from) && !from);
+    mtl_set_vrr_fps(0);
+    mtl_set_present_suspended(1);
+    CHECK("suspended present: no delay", !present_delay_plan(period, &from) && !from);
+    mtl_set_present_suspended(0);
+    test_screen_hz = 120;
+    CHECK("120 Hz display: no delay", !present_delay_plan(period, &from) && !from);
+    test_screen_hz = 60;
+    g_sdw_silent = 1;
+    CHECK("silent screen: no delay", !present_delay_plan(period, &from) && !from);
+    g_sdw_silent = 0;
+    atomic_store(&g_covered, 1);
+    CHECK("atomic covered: no delay", !present_delay_plan(period, &from) && !from);
+    atomic_store(&g_covered, 0);
+    atomic_store(&g_present_discard, 1);
+    CHECK("discarding presents: no delay", !present_delay_plan(period, &from) && !from);
+    atomic_store(&g_present_discard, 0);
+    mtl_link_mode_set(1);
+    CHECK("switch back to link: no delay", !present_delay_plan(period, &from) && !from);
+    // Exercise mtl_present_frame_delay 300-frame accounting and rollover (zero waits, no sleep).
+    mtl_link_mode_set(0); g_link_owns_layer = 0;
+    g_delay_reasons[NVN_DELAY_MODE] = 0;
+    for (uint64_t i = 246; i <= 544; i++) {
+        test_now += period;
+        nvn_present_history_put(&g_present_history, i, (test_now - 500000) / 1e9);
+        g_pres_seen = i; g_pq_in = i + 1; g_delay_ticket = 0;
+        mtl_present_frame_delay(period);
+    }
+    CHECK("300-frame rollover clears delay reason and streak counters", !g_delay_reasons[NVN_DELAY_MISSING] && !g_delay_cur_zero && !g_delay_cur_rec);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(10); setbuf(stdout, NULL);
+    if (argc == 2 && !strcmp(argv[1], "--delay")) {
+        setenv("DM_PRESENT_SNAP", "0", 1);
+        frame_delay();
+        return failed != 0;
+    }
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--metal"))) return 2;
     thresholds(); backoff(); settings(); startup_rescue(); lifecycle(); covered(); latency(); thirty(); vrr120(); vrr_agree(); forty(); game_vrr(); settling(); probation();
     if (argc == 2) metal_lifecycle();

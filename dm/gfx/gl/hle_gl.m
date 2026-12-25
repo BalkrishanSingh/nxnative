@@ -5437,6 +5437,21 @@ static void renderprogs_job(void) {
 static uint64_t g_next_swap;   // pacing without the display link: the earliest time of the next swap
 static int (*g_gl_link_active)(void) = mtl_link_active;
 static uint64_t (*g_gl_screen_wait)(double) = mtl_present_screen_wait;
+static uint64_t (*g_gl_frame_delay)(uint64_t) = mtl_present_frame_delay;
+static void swap_pace(int vs) {
+    // Paced by the display link when it runs, as the Vulkan layer's acquire: the swap interval in vsyncs
+    uint64_t period = 1000000000ull * vs / 60, now = now_ns();
+    if (S.swap_interval > 0 && g_gl_link_active() && mtl_link_wait_tick(vs, 2 * period)) g_next_swap = now_ns() + period;
+    else if (S.swap_interval > 0) {
+        if (g_next_swap > now) { uint64_t w = g_next_swap - now; struct timespec ts = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)}; nanosleep(&ts, NULL); }
+        // Without the display link, also wait until at most DM_PRESENT_DEPTH queued presents are not yet on screen (nvn_mtl.m),
+        // as NVN acquire does: otherwise any hitch lets the host clock drift ahead and fill all NWIN swapchain slots permanently
+        uint64_t screen_wait_ns = g_gl_screen_wait(period / 1e9);
+        now = now_ns();
+        g_next_swap = (!screen_wait_ns && g_next_swap && now < g_next_swap + period) ? g_next_swap + period : now + period;
+        g_gl_frame_delay(period);   // keep the next swap on its original clock
+    }
+}
 EGL(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface s) {
     (void)d; (void)s;
     dm_gfx_enter();
@@ -5449,17 +5464,7 @@ EGL(eglSwapBuffers, EGLBoolean, EGLDisplay d, EGLSurface s) {
         g_win.ticket[k] = mtl_present_ext(g_win.serial[k], vs / 60.0, (__bridge void *)g_ev, v, NULL, 1);   // bottom row first
         g_win.cur = (k + 1) % NWIN;
         if (g_win.ticket[g_win.cur]) mtl_present_wait(g_win.ticket[g_win.cur]);   // its previous present has been shown, so drawing into it again is safe
-        // Paced by the display link when it runs, as the Vulkan layer's acquire: the swap interval in vsyncs
-        uint64_t period = 1000000000ull * vs / 60, now = now_ns();
-        if (S.swap_interval > 0 && g_gl_link_active() && mtl_link_wait_tick(vs, 2 * period)) g_next_swap = now_ns() + period;
-        else if (S.swap_interval > 0) {
-            if (g_next_swap > now) { uint64_t w = g_next_swap - now; struct timespec ts = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)}; nanosleep(&ts, NULL); }
-            // Without the display link, also wait until at most DM_PRESENT_DEPTH queued presents are not yet on screen (nvn_mtl.m),
-            // as NVN acquire does: otherwise any hitch lets the host clock drift ahead and fill all NWIN swapchain slots permanently
-            uint64_t screen_wait_ns = g_gl_screen_wait(period / 1e9);
-            now = now_ns();
-            g_next_swap = (!screen_wait_ns && g_next_swap && now < g_next_swap + period) ? g_next_swap + period : now + period;
-        }
+        swap_pace(vs);
     }
     dm_gfx_leave();
     frame_end();

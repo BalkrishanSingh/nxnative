@@ -146,6 +146,9 @@ static int snap_case(void) {
     setenv("DM_RT", "0", 1); setenv("DM_PRESENT_SNAP", "2", 1); setenv("DM_FPS_TARGET", "0", 1);
     g_dm_present_link = 1; g_link = (CAMetalDisplayLink *)[NSObject new]; g_link_mode = 1;
     CHECK(mtl_snap_on() && mtl_link_active() && !mtl_link_stalled(), "snapshots on, the link active and ticking");
+    setenv("DM_PRESENT_DELAY", "1", 1);
+    present_screen_init();
+    CHECK(!mtl_present_delay_configured(), "snapshots disable adaptive delay even if requested");
     acquire_ticks(60, 0, 2, 2, "snapshots: game interval 2 waits two ticks of a 60 Hz link");
     acquire_ticks(60, 0, 1, 1, "snapshots: game interval 1 waits one tick");
     g_stall_t0 = 1;
@@ -391,6 +394,10 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     acquire_lateness();
     deferred_acquire_sync();
+    win_t paused = {.interval = 1};
+    g_fs_start = test_now; g_fs_wait = 9000000; g_fs_delay = 6000000;
+    fstep_tick(&paused, 0);
+    CHECK(!g_fs_start && !g_fs_wait && !g_fs_delay, "a skipped step consumes the delayed acquire");
     pid_t pid; int st = 1; extern char **environ;   // the snapshot and hold-off cases in processes of their own (mtl_snap_on and fstep_hold are decided once)
     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "snap", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the snapshot cases pass");
     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "hold-off", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the hold-off at 120 fps cases pass");

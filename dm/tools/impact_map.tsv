@@ -19,6 +19,7 @@ dm/host/code_write.h	*:*	runtime code-write alias and changed.tsv helpers shared
 dm/host/registration.h	*:*	linker registration layout shared by every game and graphics API
 dm/host/hle_table.c	*:*	C library import registrations shared by every game
 dm/host/hle_offline.c	*:*	offline service registrations present in every host
+dm/host/sleep_precise.h	*:*	precise timed-wait helper shared by thread sleeps and optional adaptive frame delay
 dm/host/hle_movie_av1.*	hle:*Av1Decoder*	AV1 decoding on the codec worker, beyond the static caller graph
 dm/host/hle_movie_avc.*	hle:*H264Decoder*	H.264 decoding on the codec worker, beyond the static caller graph
 dm/host/hle_movie_avc.*	hle:_ZN*5movie7Decoder*	H.264 decoding on the movie worker, beyond the static caller graph
